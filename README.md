@@ -13,7 +13,7 @@
 
 `pgrx` is a framework for developing PostgreSQL extensions in Rust and strives to be as idiomatic and safe as possible.
 
-`pgrx` supports Postgres 13 through Postgres 18.
+`pgrx` supports Postgres 15 through Postgres 19.
 
 ## Want to chat with us or get a question answered?
 
@@ -28,10 +28,12 @@
    + `cargo pgrx init`: Install new (or register existing) PostgreSQL installs
    + `cargo pgrx run`: Run your extension and interactively test it in `psql` (or `pgcli`)
    + `cargo pgrx test`: Unit-test your extension across multiple PostgreSQL versions
-   + `cargo pgrx package`: Create installation packages for your extension
+   + `cargo pgrx regress`: Run SQL regression tests and compare their output with expected files
+   + `cargo pgrx package`: Create installation packages for your extension, including RPM and DEB packages on Linux
+   + `cargo pgrx migrate`: Optionally build upgrade scripts from one small SQL file per change
    + More in the [`README.md`](cargo-pgrx/README.md)!
 - **Target Multiple Postgres Versions**
-   + Support from Postgres 13 to Postgres 17 from the same codebase
+   + Support from Postgres 15 to Postgres 19 from the same codebase
    + Use Rust feature gating to use version-specific APIs
    + Seamlessly test against all versions
 - **Automatic Schema Generation**
@@ -39,6 +41,11 @@
    + [Automatic mapping for many Rust types into PostgreSQL](#mapping-of-postgres-types-to-rust)
    + SQL schemas generated automatically (or manually via `cargo pgrx schema`)
    + Include custom SQL with `extension_sql!` & `extension_sql_file!`
+- **Automatic PostgreSQL C Macro Translation**
+   + During binding generation, pgrx transpiles nearly all of PostgreSQL's function-style C `#define` macros into Rust `macro_rules!` macros
+   + Call them through `pgrx::` with their original C names and `!`, such as `pgrx::VARSIZE_ANY!(ptr)`
+   + Their behavior follows the selected PostgreSQL installation, compiler flags, and target
+   + See [Using PostgreSQL C macros](docs/src/extension/c-macros.md) for extension examples and the [transpiler architecture](pgrx-c-macros/ARCHITECTURE.md) for implementation details
 - **Safety First**
    + Translates Rust `panic!`s into Postgres `ERROR`s that abort the transaction, not the process
    + Memory Management follows Rust's drop semantics, even in the face of `panic!` and `elog(ERROR)`
@@ -71,36 +78,48 @@
 
 ## System Requirements
 
-PGRX has been tested to work on x86_64⹋ and aarch64⹋ Linux and aarch64 macOS and x86_64⹋ Windows targets.
+PGRX has been tested to work on x86_64 Linux, aarch64 Linux, aarch64 macOS, and x86_64 Windows targets⹋.
 It is currently expected to work on other "Unix" OS with possible small changes, but those remain untested.
+
+The generated C macros need a target whose C data model the compiler can verify
+as LP64, LLP64, or ILP32, and whose Rust architecture, OS, and ABI pgrx
+recognizes. See
+[target limits](docs/src/extension/c-macros.md#understand-refusals-and-runtime-limits).
+A cross build has further requirements; see [Cross-compiling](#cross-compiling).
 
 - A Rust toolchain: `rustc`, `cargo`, and `rustfmt`. The recommended way to get these is from https://rustup.rs †
 - `git`
-- `libclang` 11 or greater (for bindgen)
-   - Debian-likes: `apt install libclang-dev` or `apt install clang`
-   - RHEL-likes: `yum install clang`
+- `libclang` 11 or greater, plus a `clang` driver and LLVM archiver from the same LLVM release
+   - Debian-likes: `apt install clang llvm libclang-dev`
+   - RHEL-likes: `yum install clang llvm`
    - Windows: download installers from https://github.com/llvm/llvm-project/releases
+   - On Linux, pgrx's CI generates the C macros with every Clang major from 14 through 23, on x86_64 and aarch64, and requires those versions to generate the same macros. Other Clang versions are not tested on Linux.
+   - `pgrx-pg-sys` uses the driver to find the target's system headers, to check the C macro profile against the PostgreSQL headers and to compile its native support archive, including the `cshim` feature. Its major version must match `libclang`. pgrx uses `CLANG_PATH` when it is set; otherwise it uses the first match among the `CLANG` recorded in a `pg_config` program's `--configure` output, the `clang` installed with `libclang`, and `clang-<major>` or `clang` on `PATH`.
+   - The archiver is `llvm-ar` from the driver's LLVM release, or `llvm-lib` for Windows targets. pgrx looks for `llvm-ar-<major>` beside a `clang-<major>` driver, then `llvm-ar` beside the driver or beside its resolved path, such as Debian's `/usr/lib/llvm-<major>/bin/llvm-ar`. Without one, builds for Unix targets use the system `ar`, which works for native builds but may not index objects built for another target.
+   - A failure to generate the C macros stops the build with an error that names the cause.
+   - A driver that loads a default configuration file, as Gentoo's Clang does, is refused. Set `CLANG_NO_DEFAULT_CONFIG=1` to build without it.
 - C compiler
-   - Linux and MacOS: GCC or Clang if `cshim` feature is enabled, and no need if the `cshim` feature is disabled
-   - Windows: MSVC or Clang
+   - Linux and macOS: a host C compiler, which builds the generator's SHA-256 backend
+   - Windows: MSVC, which Rust's MSVC targets need for linking
 - [PostgreSQL's build dependencies](https://wiki.postgresql.org/wiki/Compile_and_Install_from_source_code) ‡
-   - Debian-likes: `sudo apt-get install build-essential libreadline-dev zlib1g-dev flex bison libxml2-dev libxslt-dev libssl-dev libxml2-utils xsltproc ccache pkg-config`
+   - Debian-likes: `sudo apt-get install build-essential libreadline-dev zlib1g-dev flex bison libxml2-dev libxslt-dev libssl-dev libxml2-utils xsltproc ccache pkg-config libicu-dev`
    - RHEL-likes: `sudo yum install -y bison-devel readline-devel zlib-devel openssl-devel wget ccache && sudo yum groupinstall -y 'Development Tools'`
 
  † PGRX has no MSRV policy, thus may require the latest stable version of Rust, available via Rustup
 
  ‡ A local PostgreSQL server installation is not required. On Linux and MacOS, `cargo pgrx` can download and compile PostgreSQL versions on its own. On Windows, `cargo pgrx` downloads precompiled PostgreSQL versions from EnterpriseDB.
 
- ⹋ PGRX has not been tested to work on 32-bit, but the library attempts to handle conversion of `pg_sys::Datum`
-to and from `int8` and `double` types. Use it only for your own risk. We do not plan to add official support
-without considerable ongoing technical and financial contributions.
+ ⹋ PGRX has not been tested on 32-bit targets. The generated macro runtime's
+verified ILP32 model and the library's 32-bit Datum conversion code do not
+establish a supported 32-bit backend build. Official support would require
+ongoing technical and financial contributions.
 
 ### macOS
 
 Running PGRX on a Mac requires some additional setup.
 
-The Mac C compiler (clang) and related tools are bundled with [XCode](https://developer.apple.com/xcode/).
-XCode can be installed from the Mac App Store.
+The Mac C compiler (clang) and related tools are bundled with [Xcode](https://developer.apple.com/xcode/).
+Xcode can be installed from the Mac App Store.
 
 For additional C libraries, it's easiest to use [Homebrew](https://brew.sh/). In particular,
 you will probably need these if you don't have them already:
@@ -108,9 +127,9 @@ you will probably need these if you don't have them already:
 ```zsh
 brew install git icu4c pkg-config
 ```
-The config script that Postgres 17 uses in its build process does not automatically detect
-the Homebrew install directory. (Earlier versions of Postgres do not have this problem.)
-You may see this error:
+Postgres 16 and later build with ICU by default, and their config script does not automatically
+detect the Homebrew install directory. (Postgres 15 builds without ICU unless asked, so it does
+not have this problem.) You may see this error:
 
 ```configure: error: ICU library not found```
 
@@ -120,17 +139,24 @@ export PKG_CONFIG_PATH=/opt/homebrew/opt/icu4c/lib/pkgconfig
 ```
 on the command line before you run ```cargo pgrx init```
 
-Every once in a while, XCode will update itself and move the directory that contains
+#### Troubleshooting
+
+1. Every once in a while, Xcode will update itself and move the directory that contains
 the C compiler. When the Postgres ./config process runs during the build, it grabs the current directory
 and stores it, which means that there will be build errors if you do a full rebuild of your
 project and the old directory has disappeared. The solution is re-run `cargo pgrx init` so the
 Postgres installs get rebuilt.
 
+2.  If a build fails with errors like `unknown type name: uint8_t`:
+    You may be using too-old Xcode. This often happens with an Apple Clang version below 15.
+    This can be fixed by updating Xcode and the command-line tools. You may require an OS update
+    if the Xcode version you must update to does not support your current macOS version.
+
 ### Windows
 
 Running PGRX on Windows requires MSVC prerequisites.
 
-On Windows, please follow https://rust-lang.github.io/rustup/installation/windows-msvc.html to set up it.
+On Windows, please follow https://rust-lang.github.io/rustup/installation/windows-msvc.html to set it up.
 
 ## Getting Started
 
@@ -182,7 +208,7 @@ cargo pgrx run
 
 This compiles the extension to a shared library, copies it to the specified Postgres installation, starts that Postgres instance and connects you to a database named the same as the extension.
 
-Once `cargo-pgrx` drops us into `psql` we can [load the extension](https://www.postgresql.org/docs/13/sql-createextension.html) and do a SELECT on the example function.
+Once `cargo-pgrx` drops us into `psql` we can [load the extension](https://www.postgresql.org/docs/15/sql-createextension.html) and do a SELECT on the example function.
 
 ```sql
 my_extension=# CREATE EXTENSION my_extension;
@@ -199,27 +225,52 @@ For more details on how to manage pgrx extensions see [Managing pgrx extensions]
 
 ## Cross-compiling
 
-So far, cross-compiling extensions with pgrx has only been demonstrated under [nix](https://nixos.org/).
-Proper support in nixpkgs is still in flux, so watch this space.
+Cross-compiling builds an extension on one machine for another platform. pgrx
+does it from a *target bundle*, one file made from the target's PostgreSQL:
 
-In order to cross-compile outside of nix, you will need two ingredients:
+1) On the target platform, run [`tools/pgrx-collect-partial-bundle.sh`](tools/pgrx-collect-partial-bundle.sh).
+   It needs only a POSIX shell, `tar` and PostgreSQL's server headers, and writes a *partial bundle*
+   such as `pgrx-pg18-aarch64-unknown-linux-gnu.partial.tar.gz`. It can also take what `pg_config`
+   reports from a file or from arguments, for headers in a sysroot whose `pg_config` cannot run.
+2) Copy that file to the build host.
+3) On the build host, run `cargo pgrx package --bundle <file>`. This needs a Rust toolchain that can link
+   for the target, Clang, and the target's system headers, and no PostgreSQL, `pg_config` or `cargo pgrx init`.
 
-1) A sysroot for the cross architecture, with rust configured to invoke the linker with flags to link against this sysroot.
-2) A `pg_config` program that provides values associated with postgres compiled for the desired cross architecture.
-   This can be achieved by either emulating pg_config with qemu-user or similar, or replicating pg_config with a shell script.
+A partial bundle holds nothing generated, so it serves every pgrx version. To need only a linker on
+the build host, generate a *full bundle* instead with `cargo pgrx package --bundle-generate` in your
+extension's directory on the target. That needs Rust and Clang there, and has to be done again after
+each pgrx upgrade, since a full bundle is valid for one Rust target, PostgreSQL major version, pgrx
+version and `cshim` setting.
 
-Then, modify the standard build process in the following ways:
+The bundle comes from the target because the bindings, C macros and native
+support that pgrx builds from PostgreSQL's headers depend on how that PostgreSQL
+was built. The target platform can be a container or a CI runner. The
+[cross-compilation guide](docs/src/extension/build/cross-compile.md)
+describes both kinds of bundle, what pgrx verifies, and cross toolchains.
 
-1) Pass `--no-run` to `cargo pgrx init`, since we cannot run postgres for the cross machine.
-2) Pass one of the `--pgXX` flags to `cargo pgrx init` with the aforementioned `pg_config`.
-3) Pass the `--pg-config` flag to `cargo pgrx package` with the aforementioned `pg_config`.
-4) Pass the `--target` flag to `cargo pgrx package` with the rust triple of the cross machine.
+Library names, package layout, and RPM/DEB generation follow the bundle's
+target. Cargo's `build.target`, `CARGO_BUILD_TARGET`, forwarded Cargo flags, and
+custom JSON target specifications do not select a target for cargo-pgrx.
 
-`cargo pgrx run` will not not work.
+`cargo pgrx run` will not work.
 
 ## Upgrading
 
-As new Postgres versions are supported by `pgrx`, you can re-run the `pgrx init` process to download and compile them:
+To move an extension to a new `pgrx` release, install the matching `cargo-pgrx`, then update
+your crate's `pgrx` dependencies:
+
+```bash
+cargo install cargo-pgrx --version <VERSION> --locked
+```
+
+```bash
+cargo pgrx upgrade
+```
+
+A release that needs code or build changes has a migration guide in the top level of this
+repository, such as the [v0.20.0 Migration Guide](v0.20.0-MIGRATION.md).
+
+As new Postgres versions are supported by `pgrx`, you can re-run `cargo pgrx init` to download and compile them:
 
 ```bash
 cargo pgrx init
@@ -229,14 +280,14 @@ cargo pgrx init
 
 | Postgres Type              | Rust Type (as `Option<T>`)                              |
 |----------------------------|---------------------------------------------------------|
-| `bytea`                    | `Vec<u8>` or `&[u8]` (zero-copy)                        |
+| `bytea`                    | `Vec<u8>`, `&[u8]` (zero-copy in), or `pgrx::Bytea<'_>` (zero-copy in/out) |
 | `text`                     | `String` or `&str` (zero-copy)                          |
 | `varchar`                  | `String` or `&str` (zero-copy) or `char`                |
 | `"char"`                   | `i8`                                                    |
 | `smallint`                 | `i16`                                                   |
 | `integer`                  | `i32`                                                   |
 | `bigint`                   | `i64`                                                   |
-| `oid`                      | `u32`                                                   |
+| `oid`                      | `pgrx::pg_sys::Oid`                                     |
 | `real`                     | `f32`                                                   |
 | `double precision`         | `f64`                                                   |
 | `bool`                     | `bool`                                                  |
@@ -249,8 +300,13 @@ cargo pgrx init
 | `timestamp with time zone` | `pgrx::TimestampWithTimeZone`                           |
 | `anyarray`                 | `pgrx::AnyArray`                                        |
 | `anyelement`               | `pgrx::AnyElement`                                      |
-| `box`                      | `pgrx::pg_sys::BOX`                                     |
-| `point`                    | `pgrx::pg_sys::Point`                                   |
+| `box`                      | `pgrx::geo::Box`                                        |
+| `circle`                   | `pgrx::geo::Circle`                                     |
+| `line`                     | `pgrx::geo::Line`                                       |
+| `lseg`                     | `pgrx::geo::LineSegment`                                |
+| `path`                     | `pgrx::geo::Path`                                       |
+| `point`                    | `pgrx::geo::Point`                                      |
+| `polygon`                  | `pgrx::geo::Polygon`                                    |
 | `tid`                      | `pgrx::pg_sys::ItemPointerData`                         |
 | `cstring`                  | `&core::ffi::CStr`                                      |
 | `inet`                     | `pgrx::Inet(String)` -- TODO: needs better support      |
@@ -264,8 +320,10 @@ cargo pgrx init
 | `tsrange`                  | `pgrx::Range<pgrx::Timestamp>`                          |
 | `tstzrange`                | `pgrx::Range<pgrx::TimestampWithTimeZone>`              |
 | `NULL`                     | `Option::None`                                          |
-| `internal`                 | `pgrx::PgBox<T>` where `T` is any Rust/Postgres struct  |
+| `internal`                 | `pgrx::Internal`                                        |
 | `uuid`                     | `pgrx::Uuid([u8; 16])`                                  |
+| `tsvector`                 | `&pgrx::TsVector` or `pgrx::TsVectorBuf`                |
+| `tsquery`                  | `&pgrx::TsQuery` or `pgrx::TsQueryBuf`                  |
 
 There are also `IntoDatum` and `FromDatum` traits for implementing additional type conversions,
 along with `#[derive(PostgresType)]` and `#[derive(PostgresEnum)]` for automatic conversion of
@@ -295,7 +353,7 @@ explicitly upon database creation.
 
 ## Caveats & Known Issues
 
-There's probably more than are listed here, but a primary things of note are:
+There are probably more issues than the ones listed here, but the primary ones of note are:
 
  - Threading is not really supported.  Postgres is strictly single-threaded.  As such, if you do venture into using threads, those threads **MUST NOT** call *any* internal Postgres function, or otherwise use any Postgres-provided pointer.  There's also a potential problem with Postgres' use of `sigprocmask`.  This was being discussed on the -hackers list, even with a patch provided, but the conversation seems to have stalled (https://www.postgresql.org/message-id/flat/5EF20168.2040508%40anastigmatix.net#4533edb74194d30adfa04a6a2ce635ba).
  - How to correctly interact with Postgres in an `async` context remains unexplored.
@@ -306,9 +364,9 @@ There's probably more than are listed here, but a primary things of note are:
 
 ## TODO
 
-There's a few things on our immediate TODO list
+There are a few things on our immediate TODO list
 
- - Automatic extension schema upgrade scripts
+ - Automatic extension schema upgrade scripts (today, `cargo pgrx migrate` assembles them from hand-written SQL fragments)
  - Improved unit testing framework
  - Better/Safer API for Datum management
  - Improved generated bindings organization
@@ -341,6 +399,26 @@ error[E0080]: evaluation of constant value failed
     |
 ```
 
+### "no_thread_check_in_release": Skip the backend thread check in release builds
+
+Postgres may only be called from the backend's own thread.  pgrx remembers the first thread that
+calls into Postgres and panics when another one does.  That check runs on every call through
+pgrx's FFI guard, and several safe pgrx functions rely on it for their soundness.
+
+With the `no_thread_check_in_release` feature, a build without `debug_assertions`, which is what
+`cargo pgrx install --release` and `cargo pgrx package` make by default, compiles the check as a
+`const fn` that does nothing.  Calling Postgres from another thread is then undefined behavior that
+nothing reports, including through pgrx's safe functions.  A build with `debug_assertions`, such as
+the one `cargo pgrx test` makes by default, keeps the check.
+
+Cargo unifies features, so one crate that sets this one removes the check from every crate of the
+build that uses pgrx.  Only set it in an extension whose every dependency keeps Postgres calls on
+the backend thread.
+
+`pgrx::assert_active_thread()` is the same check as a function you can call yourself.  It runs in
+every build, whatever this feature says.  A build without pgrx's own checks has no active thread
+until the first call, so make that call on the backend thread.
+
 
 ## Contributing
 
@@ -354,20 +432,19 @@ time goes on.  Your feedback about what you'd like to be able to do with `pgrx` 
 
 ## Hacking
 
-If you're hacking on `pgrx` and want to ensure your test will run correctly, you need to have the current
-implementation of `cargo-pgrx` (from the revision you're working on) in your `PATH`.
+When you run tests in this repository, the `#[pg_test]` harness builds and runs the checkout's
+`cargo-pgrx` with `cargo run`, so tests always use the revision you're working on. Set
+`CARGO_PGRX` to the path of a `cargo-pgrx` binary to use a different one.
 
-An easy way would be to install [cargo-local-install](https://github.com/MaulingMonkey/cargo-local-install):
+Other commands, such as `cargo pgrx init`, also need a `cargo-pgrx` from the same revision.
+Install one from the checkout as described in
+[Contributing](docs/src/contributing.md#dev-environment-setup), or run it without installing,
+as in `cargo run -p cargo-pgrx -- pgrx init`.
 
-```shell
-cargo install cargo-local-install
-```
-
-and then run `cargo local-install` to install `cargo-pgrx` as specified in top-level's Cargo.toml.
-
-Don't forget to prepend `/path/to/pgrx/bin` to your `PATH`!
-
-This approach can also be used in extensions to ensure a matching version of `cargo-pgrx` is used.
+Extensions can pin a matching `cargo-pgrx` with
+[cargo-local-install](https://github.com/MaulingMonkey/cargo-local-install). This repository's
+`Cargo.toml` has a `[workspace.metadata.local-install]` entry for it as an example: `cargo local-install`
+installs that `cargo-pgrx` into `./bin`, which you then prepend to your `PATH`.
 
 ## License
 

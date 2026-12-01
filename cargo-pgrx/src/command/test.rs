@@ -7,24 +7,26 @@
 //LICENSE All rights reserved.
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+use cargo_toml::Manifest;
 use eyre::Context;
-use pgrx_pg_config::{get_target_dir, PgConfig, Pgrx};
+use pgrx_pg_config::{PgConfig, Pgrx};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::manifest::{get_package_manifest, pg_config_and_version};
-use crate::profile::CargoProfile;
 use crate::CommandExecute;
+use crate::cargo::CargoProfile;
+use crate::manifest::{get_package_manifest, pg_config_and_version};
 
 /// Run the test suite for this crate
 #[derive(clap::Args, Debug, Clone)]
 #[clap(author)]
 pub(crate) struct Test {
-    /// Do you want to run against pg13, pg14, pg15, pg16, pg17, pg18, or all?
+    /// Do you want to run against pg15, pg16, pg17, pg18, pg19, or all?
     #[clap(env = "PG_VERSION")]
     pg_version: Option<String>,
-    /// If specified, only run tests containing this string in their names
-    testname: Option<String>,
+    /// If specified, only run tests containing any of these strings in their names
+    #[clap(value_name = "TESTNAME")]
+    testnames: Vec<String>,
     /// Package to build (see `cargo help pkgid`)
     #[clap(long, short)]
     package: Option<String>,
@@ -48,21 +50,31 @@ pub(crate) struct Test {
     pgdata: Option<PathBuf>,
     #[clap(flatten)]
     features: clap_cargo::Features,
+    /// Extra cargo flags forwarded to every `cargo` invocation. Repeatable and split on whitespace: `--cargo=--config=foo` or `--cargo "--offline --frozen"`.
+    #[clap(long = "cargo", value_name = "FLAG", allow_hyphen_values = true)]
+    cargo: Vec<String>,
+    /// Don't assemble unreleased SQL fragments into the extension under test
+    #[clap(long)]
+    no_assemble_unreleased: bool,
     #[clap(from_global, action = clap::ArgAction::Count)]
     verbose: u8,
 }
 
 impl CommandExecute for Test {
     #[tracing::instrument(level = "error", skip(self))]
-    fn execute(self) -> eyre::Result<()> {
-        #[tracing::instrument(level = "error", skip(me))]
-        fn perform(me: Test, pgrx: &Pgrx) -> eyre::Result<()> {
+    fn execute(mut self) -> eyre::Result<()> {
+        #[tracing::instrument(level = "error", skip(me, package_manifest))]
+        fn perform(
+            me: Test,
+            pgrx: &Pgrx,
+            package_manifest: &Manifest,
+            package_manifest_path: &Path,
+            target_dir: &Path,
+        ) -> eyre::Result<()> {
             let mut features = me.features.clone();
-            let (package_manifest, _package_manifest_path) =
-                get_package_manifest(&me.features, me.package.as_ref(), me.manifest_path.as_ref())?;
             let (pg_config, _pg_version) = pg_config_and_version(
                 pgrx,
-                &package_manifest,
+                package_manifest,
                 me.pg_version.clone(),
                 Some(&mut features),
                 true,
@@ -75,68 +87,83 @@ impl CommandExecute for Test {
 
             test_extension(
                 &pg_config,
-                me.manifest_path.as_ref(),
-                me.package.as_ref(),
+                package_manifest_path,
                 &profile,
                 me.no_schema,
                 &features,
-                me.testname,
+                &me.testnames,
                 me.runas,
                 me.pgdata,
+                target_dir,
+                &me.cargo,
+                me.no_assemble_unreleased,
             )?;
 
             Ok(())
         }
 
-        let (package_manifest, _) = get_package_manifest(
+        let (package_manifest, package_manifest_path, target_dir) = get_package_manifest(
             &self.features,
-            self.package.as_ref(),
-            self.manifest_path.as_ref(),
+            self.package.as_deref(),
+            self.manifest_path.as_deref(),
+            &self.cargo,
         )?;
         let pgrx = Pgrx::from_config()?;
-        if self.pg_version == Some("all".to_string()) {
+
+        (self.pg_version, self.testnames) =
+            resolve_test_args(self.pg_version.take(), self.testnames, |arg| {
+                arg == "all" || pgrx.is_feature_flag(arg)
+            })?;
+
+        if self.pg_version.as_deref() == Some("all") {
             // run the tests for **all** the Postgres versions we know about
             for v in crate::manifest::all_pg_in_both_tomls(&package_manifest, &pgrx) {
                 let mut versioned_test = self.clone();
                 versioned_test.pg_version = Some(v?.label()?);
-                perform(versioned_test, &pgrx)?;
+                perform(
+                    versioned_test,
+                    &pgrx,
+                    &package_manifest,
+                    &package_manifest_path,
+                    &target_dir,
+                )?;
             }
 
             Ok(())
         } else {
             // attempt to run the test for the Postgres version `run_test()` will figure out
-            perform(self, &pgrx)
+            perform(self, &pgrx, &package_manifest, &package_manifest_path, &target_dir)
         }
     }
 }
 
 #[tracing::instrument(skip_all, fields(
     pg_version = %pg_config.version()?,
-    testname =  tracing::field::Empty,
+    testnames = tracing::field::Empty,
     ?profile,
 ))]
-pub fn test_extension(
+pub(crate) fn test_extension(
     pg_config: &PgConfig,
-    user_manifest_path: Option<impl AsRef<Path>>,
-    user_package: Option<&String>,
+    package_manifest_path: &Path,
     profile: &CargoProfile,
     no_schema: bool,
     features: &clap_cargo::Features,
-    testname: Option<impl AsRef<str>>,
+    testnames: &[String],
     runas: Option<String>,
     pgdata: Option<PathBuf>,
+    target_dir: &Path,
+    cargo_flags: &[String],
+    no_assemble_unreleased: bool,
 ) -> eyre::Result<()> {
     #[cfg(target_os = "windows")]
     if runas.is_some() {
         eyre::bail!("`--runas` is not supported on Windows");
     }
 
-    if let Some(ref testname) = testname {
-        tracing::Span::current().record("testname", tracing::field::display(&testname.as_ref()));
+    if !testnames.is_empty() {
+        tracing::Span::current().record("testnames", tracing::field::display(&testnames.join(",")));
     }
-    let target_dir = get_target_dir()?;
-
-    let mut command = crate::env::cargo();
+    let mut command = crate::cargo::cargo();
 
     let no_default_features_arg = features.no_default_features;
     let mut features_arg = features.features.join(" ");
@@ -148,12 +175,24 @@ pub fn test_extension(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .arg("test")
-        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_TARGET_DIR", target_dir)
         .env("PGRX_FEATURES", features_arg.clone())
         .env("PGRX_NO_DEFAULT_FEATURES", if no_default_features_arg { "true" } else { "false" })
         .env("PGRX_ALL_FEATURES", if features.all_features { "true" } else { "false" })
         .env("PGRX_BUILD_PROFILE", profile.name())
         .env("PGRX_NO_SCHEMA", if no_schema { "true" } else { "false" });
+
+    // The `--cargo` passthrough reaches every cargo invocation; here, `cargo test`.
+    for arg in crate::metadata::split_cargo_flags(cargo_flags) {
+        command.arg(arg);
+    }
+
+    apply_resolved_manifest_to_test_command(&mut command, package_manifest_path);
+
+    // The test framework runs `cargo pgrx install` itself, which reads this.
+    if no_assemble_unreleased {
+        command.env("PGRX_NO_ASSEMBLE_UNRELEASED", "true");
+    }
 
     if let Some(runas) = runas {
         command.env("CARGO_PGRX_TEST_RUNAS", runas);
@@ -182,19 +221,7 @@ pub fn test_extension(
 
     command.args(profile.cargo_args());
 
-    if let Some(user_manifest_path) = user_manifest_path {
-        command.arg("--manifest-path");
-        command.arg(user_manifest_path.as_ref());
-    }
-
-    if let Some(user_package) = user_package {
-        command.arg("--package");
-        command.arg(user_package);
-    }
-
-    if let Some(testname) = testname {
-        command.arg(testname.as_ref());
-    }
+    apply_test_filters_to_command(&mut command, testnames);
 
     eprintln!("{command:?}");
 
@@ -207,4 +234,170 @@ pub fn test_extension(
     }
 
     Ok(())
+}
+
+fn resolve_test_args<F>(
+    pg_version: Option<String>,
+    mut testnames: Vec<String>,
+    is_pg_selector: F,
+) -> eyre::Result<(Option<String>, Vec<String>)>
+where
+    F: FnOnce(&str) -> bool,
+{
+    super::reject_removed_pg_version(pg_version.as_deref())?;
+    Ok(match pg_version {
+        Some(first) if is_pg_selector(&first) => (Some(first), testnames),
+        Some(first) => {
+            testnames.insert(0, first);
+            (None, testnames)
+        }
+        None => (None, testnames),
+    })
+}
+
+fn apply_test_filters_to_command(command: &mut std::process::Command, testnames: &[String]) {
+    if !testnames.is_empty() {
+        command.arg("--");
+        command.args(testnames);
+    }
+}
+
+fn apply_resolved_manifest_to_test_command(
+    command: &mut std::process::Command,
+    package_manifest_path: &Path,
+) {
+    command
+        .env("PGRX_MANIFEST_PATH", package_manifest_path)
+        .arg("--manifest-path")
+        .arg(package_manifest_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Test, apply_resolved_manifest_to_test_command, apply_test_filters_to_command};
+    use clap::{Args, Parser, Subcommand};
+    use std::path::Path;
+    use std::process::Command;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[derive(Parser)]
+    struct CargoCli {
+        #[clap(subcommand)]
+        subcommand: CargoSubcommand,
+        #[clap(short = 'v', long, action = clap::ArgAction::Count, global = true)]
+        verbose: u8,
+    }
+
+    #[derive(Subcommand)]
+    enum CargoSubcommand {
+        Pgrx(PgrxCli),
+    }
+
+    #[derive(Args)]
+    struct PgrxCli {
+        #[clap(subcommand)]
+        subcommand: PgrxSubcommand,
+    }
+
+    #[derive(Subcommand)]
+    enum PgrxSubcommand {
+        Test(Test),
+    }
+
+    #[test]
+    fn test_cli_accepts_multiple_testnames() {
+        let parsed = CargoCli::try_parse_from([
+            "cargo",
+            "pgrx",
+            "test",
+            "--package",
+            "extension",
+            "pg18",
+            "test_a",
+            "test_b",
+            "test_n",
+        ])
+        .expect("multiple test filters should parse");
+
+        let CargoSubcommand::Pgrx(PgrxCli { subcommand: PgrxSubcommand::Test(test) }) =
+            parsed.subcommand;
+        assert_eq!(test.pg_version.as_deref(), Some("pg18"));
+        assert_eq!(test.testnames, strings(&["test_a", "test_b", "test_n"]));
+    }
+
+    #[test]
+    fn resolve_test_args_treats_non_version_first_arg_as_testname() {
+        let (pg_version, testnames) = super::resolve_test_args(
+            Some("test_a".to_string()),
+            strings(&["test_b", "test_n"]),
+            |arg| arg == "all" || arg == "pg18",
+        )
+        .unwrap();
+
+        assert_eq!(pg_version, None);
+        assert_eq!(testnames, strings(&["test_a", "test_b", "test_n"]));
+    }
+
+    #[test]
+    fn resolve_test_args_keeps_pg_selector() {
+        let (pg_version, testnames) = super::resolve_test_args(
+            Some("pg18".to_string()),
+            strings(&["test_a", "test_b"]),
+            |arg| arg == "all" || arg == "pg18",
+        )
+        .unwrap();
+
+        assert_eq!(pg_version.as_deref(), Some("pg18"));
+        assert_eq!(testnames, strings(&["test_a", "test_b"]));
+    }
+
+    #[test]
+    fn resolve_test_args_rejects_removed_versions_before_test_filter_fallback() {
+        for label in ["pg13", "pg14"] {
+            let err = super::resolve_test_args(Some(label.into()), vec![], |_| false)
+                .expect_err("removed versions must not become test filters");
+            assert!(err.to_string().contains("no longer supported"));
+        }
+    }
+
+    #[test]
+    fn test_filters_are_passed_to_libtest_after_separator() {
+        let mut command = Command::new("cargo");
+        command.arg("test");
+        apply_test_filters_to_command(&mut command, &strings(&["test_a", "test_b", "test_n"]));
+
+        let args = command.get_args().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
+        assert_eq!(args, ["test", "--", "test_a", "test_b", "test_n"]);
+    }
+
+    #[test]
+    fn test_command_targets_resolved_manifest_for_outer_and_inner_builds() {
+        let package_manifest_path = Path::new("/workspace/postgres/Cargo.toml");
+        let mut command = Command::new("cargo");
+        command.arg("test");
+
+        apply_resolved_manifest_to_test_command(&mut command, package_manifest_path);
+
+        let args = command.get_args().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
+        assert!(
+            args.windows(2).any(|window| {
+                window[0].as_ref() == "--manifest-path"
+                    && window[1].as_ref() == package_manifest_path.to_string_lossy()
+            }),
+            "outer cargo test should target the resolved package manifest: {args:?}"
+        );
+
+        let manifest_env = command
+            .get_envs()
+            .find_map(|(key, value)| (key == "PGRX_MANIFEST_PATH").then_some(value))
+            .flatten();
+        assert_eq!(
+            manifest_env,
+            Some(package_manifest_path.as_os_str()),
+            "inner pgrx-test install should receive the resolved package manifest"
+        );
+    }
 }

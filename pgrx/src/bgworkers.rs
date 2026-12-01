@@ -71,14 +71,6 @@ pub struct BackgroundWorker {}
 impl BackgroundWorker {
     /// What is our name?
     pub fn get_name() -> &'static str {
-        #[cfg(any(
-            feature = "pg13",
-            feature = "pg14",
-            feature = "pg15",
-            feature = "pg16",
-            feature = "pg17",
-            feature = "pg18"
-        ))]
         const LEN: usize = 96;
 
         unsafe {
@@ -111,7 +103,10 @@ impl BackgroundWorker {
     #[must_use = "you aren't getting the same bool back if you call this twice"]
     pub fn sighup_received() -> bool {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
         }
         // toggle the bool to false, returning whatever it was
         GOT_SIGHUP.swap(false, Ordering::SeqCst)
@@ -123,7 +118,10 @@ impl BackgroundWorker {
     #[must_use = "you aren't getting the same bool back if you call this twice"]
     pub fn sigterm_received() -> bool {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
         }
         // toggle the bool to false, returning whatever it was
         GOT_SIGTERM.swap(false, Ordering::SeqCst)
@@ -135,7 +133,10 @@ impl BackgroundWorker {
     #[must_use = "you aren't getting the same bool back if you call this twice"]
     pub fn sigint_received() -> bool {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
         }
         // toggle the bool to false, returning whatever it was
         GOT_SIGINT.swap(false, Ordering::SeqCst)
@@ -147,7 +148,10 @@ impl BackgroundWorker {
     #[must_use = "you aren't getting the same bool back if you call this twice"]
     pub fn sigchld_received() -> bool {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
         }
         // toggle the bool to false, returning whatever it was
         GOT_SIGCHLD.swap(false, Ordering::SeqCst)
@@ -158,7 +162,10 @@ impl BackgroundWorker {
     /// Returns true if we're still supposed to be alive and haven't received a SIGTERM
     pub fn wait_latch(timeout: Option<Duration>) -> bool {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
         }
         let wakeup_flags = match timeout {
             Some(t) => wait_latch(
@@ -175,7 +182,10 @@ impl BackgroundWorker {
     /// Is this `BackgroundWorker` allowed to continue?
     pub fn worker_continue() -> bool {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
         }
         pg_sys::WL_POSTMASTER_DEATH as i32 != 0
     }
@@ -184,7 +194,10 @@ impl BackgroundWorker {
     /// connect to via SPI
     pub fn connect_worker_to_spi(dbname: Option<&str>, username: Option<&str>) {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
         }
         let db = dbname.and_then(|rs| CString::new(rs).ok());
         let db: *const c_char = db.as_ref().map_or(std::ptr::null(), |i| i.as_ptr());
@@ -193,15 +206,25 @@ impl BackgroundWorker {
         let user: *const c_char = user.as_ref().map_or(std::ptr::null(), |i| i.as_ptr());
 
         unsafe {
-            #[cfg(any(
-                feature = "pg13",
-                feature = "pg14",
-                feature = "pg15",
-                feature = "pg16",
-                feature = "pg17",
-                feature = "pg18"
-            ))]
             pg_sys::BackgroundWorkerInitializeConnection(db, user, 0);
+        };
+    }
+
+    /// Intended to be called once to indicate the database and user to use to
+    /// connect to via SPI
+    pub fn connect_worker_to_spi_by_oid(dboid: Option<pg_sys::Oid>, useroid: Option<pg_sys::Oid>) {
+        unsafe {
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
+        }
+
+        let dboid = dboid.unwrap_or(pg_sys::Oid::INVALID);
+        let useroid = useroid.unwrap_or(pg_sys::Oid::INVALID);
+
+        unsafe {
+            pg_sys::BackgroundWorkerInitializeConnectionByOid(dboid, useroid, 0);
         };
     }
 
@@ -216,53 +239,32 @@ impl BackgroundWorker {
     /// ```
     pub fn attach_signal_handlers(wake: SignalWakeFlags) {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
             if wake.contains(SignalWakeFlags::SIGHUP) {
-                #[cfg(any(
-                    feature = "pg13",
-                    feature = "pg14",
-                    feature = "pg15",
-                    feature = "pg16",
-                    feature = "pg17"
-                ))]
+                #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
                 pg_sys::pqsignal(pg_sys::SIGHUP as i32, Some(worker_spi_sighup));
-                #[cfg(feature = "pg18")]
+                #[cfg(any(feature = "pg18", feature = "pg19"))]
                 pg_sys::pqsignal_be(pg_sys::SIGHUP as i32, Some(worker_spi_sighup));
             }
             if wake.contains(SignalWakeFlags::SIGTERM) {
-                #[cfg(any(
-                    feature = "pg13",
-                    feature = "pg14",
-                    feature = "pg15",
-                    feature = "pg16",
-                    feature = "pg17"
-                ))]
+                #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
                 pg_sys::pqsignal(pg_sys::SIGTERM as i32, Some(worker_spi_sigterm));
-                #[cfg(feature = "pg18")]
+                #[cfg(any(feature = "pg18", feature = "pg19"))]
                 pg_sys::pqsignal_be(pg_sys::SIGTERM as i32, Some(worker_spi_sigterm));
             }
             if wake.contains(SignalWakeFlags::SIGINT) {
-                #[cfg(any(
-                    feature = "pg13",
-                    feature = "pg14",
-                    feature = "pg15",
-                    feature = "pg16",
-                    feature = "pg17"
-                ))]
+                #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
                 pg_sys::pqsignal(pg_sys::SIGINT as i32, Some(worker_spi_sigint));
-                #[cfg(feature = "pg18")]
+                #[cfg(any(feature = "pg18", feature = "pg19"))]
                 pg_sys::pqsignal_be(pg_sys::SIGINT as i32, Some(worker_spi_sigint));
             }
             if wake.contains(SignalWakeFlags::SIGCHLD) {
-                #[cfg(any(
-                    feature = "pg13",
-                    feature = "pg14",
-                    feature = "pg15",
-                    feature = "pg16",
-                    feature = "pg17"
-                ))]
+                #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
                 pg_sys::pqsignal(pg_sys::SIGCHLD as i32, Some(worker_spi_sigchld));
-                #[cfg(feature = "pg18")]
+                #[cfg(any(feature = "pg18", feature = "pg19"))]
                 pg_sys::pqsignal_be(pg_sys::SIGCHLD as i32, Some(worker_spi_sigchld));
             }
             pg_sys::BackgroundWorkerUnblockSignals();
@@ -275,7 +277,10 @@ impl BackgroundWorker {
         transaction_body: F,
     ) -> R {
         unsafe {
-            assert!(!pg_sys::MyBgworkerEntry.is_null(), "BackgroundWorker associated functions can only be called from a registered background worker");
+            assert!(
+                !pg_sys::MyBgworkerEntry.is_null(),
+                "BackgroundWorker associated functions can only be called from a registered background worker"
+            );
             pg_sys::SetCurrentStatementStartTimestamp();
             pg_sys::StartTransactionCommand();
             pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
@@ -289,24 +294,40 @@ impl BackgroundWorker {
     }
 }
 
-unsafe extern "C-unwind" fn worker_spi_sighup(_signal_args: i32) {
+unsafe extern "C-unwind" fn worker_spi_sighup(
+    _signal_args: i32,
+    // Postgres 19 added a `pg_signal_info` argument to `SIGNAL_ARGS`
+    #[cfg(feature = "pg19")] _siginfo: *const pg_sys::pg_signal_info,
+) {
     GOT_SIGHUP.store(true, Ordering::SeqCst);
     (&raw mut pg_sys::ConfigReloadPending).write_volatile(1);
     pg_sys::SetLatch(pg_sys::MyLatch);
 }
 
-unsafe extern "C-unwind" fn worker_spi_sigterm(_signal_args: i32) {
+unsafe extern "C-unwind" fn worker_spi_sigterm(
+    _signal_args: i32,
+    // Postgres 19 added a `pg_signal_info` argument to `SIGNAL_ARGS`
+    #[cfg(feature = "pg19")] _siginfo: *const pg_sys::pg_signal_info,
+) {
     GOT_SIGTERM.store(true, Ordering::SeqCst);
     (&raw mut pg_sys::ShutdownRequestPending).write_volatile(1);
     pg_sys::SetLatch(pg_sys::MyLatch);
 }
 
-unsafe extern "C-unwind" fn worker_spi_sigint(_signal_args: i32) {
+unsafe extern "C-unwind" fn worker_spi_sigint(
+    _signal_args: i32,
+    // Postgres 19 added a `pg_signal_info` argument to `SIGNAL_ARGS`
+    #[cfg(feature = "pg19")] _siginfo: *const pg_sys::pg_signal_info,
+) {
     GOT_SIGINT.store(true, Ordering::SeqCst);
     pg_sys::SetLatch(pg_sys::MyLatch);
 }
 
-unsafe extern "C-unwind" fn worker_spi_sigchld(_signal_args: i32) {
+unsafe extern "C-unwind" fn worker_spi_sigchld(
+    _signal_args: i32,
+    // Postgres 19 added a `pg_signal_info` argument to `SIGNAL_ARGS`
+    #[cfg(feature = "pg19")] _siginfo: *const pg_sys::pg_signal_info,
+) {
     GOT_SIGCHLD.store(true, Ordering::SeqCst);
     pg_sys::SetLatch(pg_sys::MyLatch);
 }
@@ -487,7 +508,7 @@ impl BackgroundWorkerBuilder {
         BackgroundWorkerBuilder {
             bgw_name: name.to_string(),
             bgw_type: name.to_string(),
-            bgw_flags: BGWflags::empty(),
+            bgw_flags: BGWflags::BGWORKER_SHMEM_ACCESS, // required since Postgres 15
             bgw_start_time: BgWorkerStartTime::PostmasterStart,
             bgw_restart_time: None,
             bgw_library_name: name.to_string(),
@@ -673,12 +694,12 @@ impl<'a> From<&'a BackgroundWorkerBuilder> for pg_sys::BackgroundWorker {
                 Some(d) => d.as_secs() as i32,
             },
             bgw_library_name: {
-                #[cfg(not(any(feature = "pg17", feature = "pg18")))]
+                #[cfg(not(any(feature = "pg17", feature = "pg18", feature = "pg19")))]
                 {
                     RpgffiChar::from(&builder.bgw_library_name[..]).0
                 }
 
-                #[cfg(any(feature = "pg17", feature = "pg18"))]
+                #[cfg(any(feature = "pg17", feature = "pg18", feature = "pg19"))]
                 {
                     RpgffiChar1024::from(&builder.bgw_library_name[..]).0
                 }
@@ -700,20 +721,12 @@ fn wait_latch(timeout: libc::c_long, wakeup_flags: WLflags) -> i32 {
             pg_sys::PG_WAIT_EXTENSION,
         );
         pg_sys::ResetLatch(pg_sys::MyLatch);
-        pg_sys::check_for_interrupts!();
+        pg_sys::CHECK_FOR_INTERRUPTS!();
 
         latch
     }
 }
 
-#[cfg(any(
-    feature = "pg13",
-    feature = "pg14",
-    feature = "pg15",
-    feature = "pg16",
-    feature = "pg17",
-    feature = "pg18"
-))]
 type RpgffiChar = RpgffiChar96;
 
 #[allow(dead_code)]

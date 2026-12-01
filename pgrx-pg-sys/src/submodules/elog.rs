@@ -47,11 +47,20 @@ pub enum PgLogLevel {
     /// \[WARNING\] is for unexpected messages.
     WARNING = crate::WARNING as isize,
 
+    /// Same as WARNING for the client, but never sent to the server log.
+    #[allow(non_camel_case_types)]
+    WARNING_CLIENT_ONLY = crate::WARNING_CLIENT_ONLY as isize,
+
     /// user error - abort transaction; return to known state
     ERROR = crate::PGERROR as isize,
 
     /// fatal error - abort process
     FATAL = crate::FATAL as isize,
+
+    /// Same as FATAL for the client, but never sent to the server log.  Postgres 19 and later.
+    #[cfg(feature = "pg19")]
+    #[allow(non_camel_case_types)]
+    FATAL_CLIENT_ONLY = crate::FATAL_CLIENT_ONLY as isize,
 
     /// take down the other backends with me
     PANIC = crate::PANIC as isize,
@@ -60,6 +69,12 @@ pub enum PgLogLevel {
 impl From<isize> for PgLogLevel {
     #[inline]
     fn from(i: isize) -> Self {
+        // Checked apart from the chain below because an `else if` can't carry a `cfg`.
+        #[cfg(feature = "pg19")]
+        if i == PgLogLevel::FATAL_CLIENT_ONLY as isize {
+            return PgLogLevel::FATAL_CLIENT_ONLY;
+        }
+
         if i == PgLogLevel::DEBUG5 as isize {
             PgLogLevel::DEBUG5
         } else if i == PgLogLevel::DEBUG4 as isize {
@@ -70,12 +85,18 @@ impl From<isize> for PgLogLevel {
             PgLogLevel::DEBUG2
         } else if i == PgLogLevel::DEBUG1 as isize {
             PgLogLevel::DEBUG1
+        } else if i == PgLogLevel::LOG as isize {
+            PgLogLevel::LOG
+        } else if i == PgLogLevel::LOG_SERVER_ONLY as isize {
+            PgLogLevel::LOG_SERVER_ONLY
         } else if i == PgLogLevel::INFO as isize {
             PgLogLevel::INFO
         } else if i == PgLogLevel::NOTICE as isize {
             PgLogLevel::NOTICE
         } else if i == PgLogLevel::WARNING as isize {
             PgLogLevel::WARNING
+        } else if i == PgLogLevel::WARNING_CLIENT_ONLY as isize {
+            PgLogLevel::WARNING_CLIENT_ONLY
         } else if i == PgLogLevel::ERROR as isize {
             PgLogLevel::ERROR
         } else if i == PgLogLevel::FATAL as isize {
@@ -96,6 +117,57 @@ impl From<i32> for PgLogLevel {
     }
 }
 
+impl PgLogLevel {
+    /// Denotes whether this log level will be logged to the server/client log, or would it result
+    /// in a no-op.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_interesting(&self) -> bool {
+        unsafe {
+            // SAFETY: PgLogLevel supplies a valid log level, and the generated binding guards
+            // the backend thread and PostgreSQL error boundary.
+            crate::message_level_is_interesting(*self as _)
+        }
+    }
+}
+
+// Trait used by the elog/ereport macros to convert message arguments into
+// `Cow<'static, str>` for `ErrorReport`. This allows:
+//   - `fmt::Arguments` for plain literals → `Cow::Borrowed` via `as_str()` (zero allocation)
+//   - `fmt::Arguments` with placeholders → `Cow::Owned` via `.to_string()` (one allocation)
+//   - `String` → `Cow::Owned` (zero extra allocation, moved)
+#[doc(hidden)]
+pub trait IntoMessage {
+    fn into_message(self) -> std::borrow::Cow<'static, str>;
+}
+
+impl IntoMessage for &'static str {
+    #[inline]
+    fn into_message(self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(self)
+    }
+}
+
+impl IntoMessage for String {
+    #[inline]
+    fn into_message(self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(self)
+    }
+}
+
+impl IntoMessage for std::fmt::Arguments<'_> {
+    #[inline]
+    fn into_message(self) -> std::borrow::Cow<'static, str> {
+        // `as_str()` returns `Some(&'static str)` for plain literals (e.g. `format_args!("hello")`)
+        // avoiding heap allocation entirely via `Cow::Borrowed`.
+        // For format strings with placeholders it returns `None`, falling back to `.to_string()`.
+        match self.as_str() {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => std::borrow::Cow::Owned(self.to_string()),
+        }
+    }
+}
+
 /// Log to Postgres' `debug5` log level.
 ///
 /// This macro accepts arguments like the [`println`] and [`format`] macros.
@@ -105,12 +177,7 @@ impl From<i32> for PgLogLevel {
 /// [PostgreSQL settings](https://www.postgresql.org/docs/current/runtime-config-logging.html) are configured.
 #[macro_export]
 macro_rules! debug5 {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::DEBUG5, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::DEBUG5, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `debug4` log level.
@@ -122,12 +189,7 @@ macro_rules! debug5 {
 /// [PostgreSQL settings](https://www.postgresql.org/docs/current/runtime-config-logging.html) are configured.
 #[macro_export]
 macro_rules! debug4 {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::DEBUG4, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::DEBUG4, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `debug3` log level.
@@ -139,12 +201,7 @@ macro_rules! debug4 {
 /// [PostgreSQL settings](https://www.postgresql.org/docs/current/runtime-config-logging.html) are configured.
 #[macro_export]
 macro_rules! debug3 {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::DEBUG3, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::DEBUG3, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `debug2` log level.
@@ -156,12 +213,7 @@ macro_rules! debug3 {
 /// [PostgreSQL settings](https://www.postgresql.org/docs/current/runtime-config-logging.html) are configured.
 #[macro_export]
 macro_rules! debug2 {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::DEBUG2, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::DEBUG2, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `debug1` log level.
@@ -173,12 +225,7 @@ macro_rules! debug2 {
 /// [PostgreSQL settings](https://www.postgresql.org/docs/current/runtime-config-logging.html) are configured.
 #[macro_export]
 macro_rules! debug1 {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::DEBUG1, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::DEBUG1, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `log` log level.
@@ -190,12 +237,7 @@ macro_rules! debug1 {
 /// [PostgreSQL settings](https://www.postgresql.org/docs/current/runtime-config-logging.html) are configured.
 #[macro_export]
 macro_rules! log {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::LOG, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::LOG, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `info` log level.
@@ -204,12 +246,7 @@ macro_rules! log {
 /// See [`fmt`](std::fmt) for information about options.
 #[macro_export]
 macro_rules! info {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::INFO, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::INFO, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `notice` log level.
@@ -218,12 +255,7 @@ macro_rules! info {
 /// See [`fmt`](std::fmt) for information about options.
 #[macro_export]
 macro_rules! notice {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::NOTICE, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::NOTICE, $crate::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `warning` log level.
@@ -232,12 +264,7 @@ macro_rules! notice {
 /// See [`fmt`](std::fmt) for information about options.
 #[macro_export]
 macro_rules! warning {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::WARNING, $crate::errcodes::PgSqlErrorCode::ERRCODE_WARNING, alloc::format!($($arg)*).as_str());
-        }
-    )
+    ($($arg:tt)*) => { $crate::ereport!($crate::elog::PgLogLevel::WARNING, $crate::errcodes::PgSqlErrorCode::ERRCODE_WARNING, format_args!($($arg)*)) };
 }
 
 /// Log to Postgres' `error` log level.  This will abort the current Postgres transaction.
@@ -246,13 +273,7 @@ macro_rules! warning {
 /// See [`fmt`](std::fmt) for information about options.
 #[macro_export]
 macro_rules! error {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::ERROR, $crate::errcodes::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, alloc::format!($($arg)*).as_str());
-            unreachable!()
-        }
-    );
+    ($($arg:tt)*) => {{ $crate::ereport!($crate::elog::PgLogLevel::ERROR, $crate::errcodes::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format_args!($($arg)*)); unreachable!() }};
 }
 
 /// Log to Postgres' `fatal` log level.  This will abort the current Postgres backend connection process.
@@ -262,13 +283,7 @@ macro_rules! error {
 #[allow(non_snake_case)]
 #[macro_export]
 macro_rules! FATAL {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::FATAL, $crate::errcodes::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, alloc::format!($($arg)*).as_str());
-            unreachable!()
-        }
-    )
+    ($($arg:tt)*) => {{ $crate::ereport!($crate::elog::PgLogLevel::FATAL, $crate::errcodes::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format_args!($($arg)*)); unreachable!() }};
 }
 
 /// Log to Postgres' `panic` log level.  This will cause the entire Postgres cluster to crash.
@@ -278,13 +293,7 @@ macro_rules! FATAL {
 #[allow(non_snake_case)]
 #[macro_export]
 macro_rules! PANIC {
-    ($($arg:tt)*) => (
-        {
-            extern crate alloc;
-            $crate::ereport!($crate::elog::PgLogLevel::PANIC, $crate::errcodes::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, alloc::format!($($arg)*).as_str());
-            unreachable!()
-        }
-    )
+    ($($arg:tt)*) => {{ $crate::ereport!($crate::elog::PgLogLevel::PANIC, $crate::errcodes::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format_args!($($arg)*)); unreachable!() }};
 }
 
 // shamelessly borrowed from https://docs.rs/stdext/0.2.1/src/stdext/macros.rs.html#61-72
@@ -319,6 +328,14 @@ macro_rules! function_name {
 /// - `message: String`
 /// - (optional) `detail: String`
 ///
+/// ## Errors while reporting
+///
+/// Postgres can raise an ERROR while it emits a message below [PgLogLevel::ERROR], for example
+/// from an error context callback.  That ERROR unwinds the calling Rust code as a panic, like
+/// one from any `pg_sys` function.  The level macros, such as `warning!`, expand to this one
+/// and behave the same.  In a destructor that runs while another panic unwinds, it is a second
+/// panic, and Rust aborts the process.
+///
 /// ## Examples
 ///
 /// ```rust,no_run
@@ -337,103 +354,274 @@ macro_rules! function_name {
 #[macro_export]
 macro_rules! ereport {
     (ERROR, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
+        $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
             $(.set_detail($detail))?
             .report($crate::elog::PgLogLevel::ERROR);
         unreachable!();
     };
 
     (PANIC, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
+        $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
             $(.set_detail($detail))?
             .report($crate::elog::PgLogLevel::PANIC);
         unreachable!();
     };
 
     (FATAL, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
+        $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
             $(.set_detail($detail))?
             .report($crate::elog::PgLogLevel::FATAL);
         unreachable!();
     };
 
     (WARNING, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::WARNING)
+        if $crate::elog::PgLogLevel::WARNING.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::WARNING)
+        }
     };
 
     (NOTICE, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::NOTICE)
+        if $crate::elog::PgLogLevel::NOTICE.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::NOTICE)
+        }
     };
 
     (INFO, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::INFO)
+        if $crate::elog::PgLogLevel::INFO.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::INFO)
+        }
     };
 
     (LOG, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::LOG)
+        if $crate::elog::PgLogLevel::LOG.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::LOG)
+        }
     };
 
     (DEBUG5, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::DEBUG5)
+        if $crate::elog::PgLogLevel::DEBUG5.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG5)
+        }
     };
 
     (DEBUG4, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::DEBUG4)
+        if $crate::elog::PgLogLevel::DEBUG4.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG4)
+        }
     };
 
     (DEBUG3, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::DEBUG3)
+        if $crate::elog::PgLogLevel::DEBUG3.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG3)
+        }
     };
 
     (DEBUG2, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::DEBUG2)
+        if $crate::elog::PgLogLevel::DEBUG2.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG2)
+        }
     };
 
     (DEBUG1, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($crate::elog::PgLogLevel::DEBUG1)
+        if $crate::elog::PgLogLevel::DEBUG1.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG1)
+        }
     };
 
     ($loglevel:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
-        $crate::panic::ErrorReport::new($errcode, $message, $crate::function_name!())
-            $(.set_detail($detail))?
-            .report($loglevel);
-    };
-}
-
-/// Is an interrupt pending?
-#[inline]
-pub fn interrupt_pending() -> bool {
-    unsafe { crate::InterruptPending != 0 }
-}
-
-/// If an interrupt is pending (perhaps a user-initiated "cancel query" message to this backend),
-/// this will safely abort the current transaction
-#[macro_export]
-macro_rules! check_for_interrupts {
-    () => {
-        #[allow(unused_unsafe)]
-        unsafe {
-            if $crate::InterruptPending != 0 {
-                $crate::ProcessInterrupts();
-            }
+        if $loglevel.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                $(.set_detail($detail))?
+                .report($loglevel);
         }
     };
+}
+
+/// Send some kind of message to Postgres similar to the ereport macro, while specifying
+/// a text domain, analogous to Postgres' `ereport_domain` C macro.
+///
+/// The argument order is:
+/// - `log_level: [PgLogLevel]`
+/// - `error_code: [PgSqlErrorCode]`
+/// - `message: String`
+/// - (optional) `detail: String`
+///
+/// ## Examples
+///
+/// ```rust,no_run
+/// # use pgrx_pg_sys::ereport_domain;
+/// # use pgrx_pg_sys::elog::PgLogLevel;
+/// # use pgrx_pg_sys::errcodes::PgSqlErrorCode;
+/// ereport_domain!(PgLogLevel::ERROR, "my_extension", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "oh noes!");
+/// ```
+///
+/// ```rust,no_run
+/// # use pgrx_pg_sys::ereport_domain;
+/// # use pgrx_pg_sys::elog::PgLogLevel;
+/// # use pgrx_pg_sys::errcodes::PgSqlErrorCode;
+/// ereport_domain!(PgLogLevel::LOG, "my_extension", PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, "translated message");
+/// ```
+#[macro_export]
+macro_rules! ereport_domain {
+    (ERROR, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+            .set_domain($domain)
+            $(.set_detail($detail))?
+            .report($crate::elog::PgLogLevel::ERROR);
+        unreachable!();
+    };
+
+    (PANIC, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+            .set_domain($domain)
+            $(.set_detail($detail))?
+            .report($crate::elog::PgLogLevel::PANIC);
+        unreachable!();
+    };
+
+    (FATAL, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+            .set_domain($domain)
+            $(.set_detail($detail))?
+            .report($crate::elog::PgLogLevel::FATAL);
+        unreachable!();
+    };
+
+    (WARNING, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::WARNING.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::WARNING)
+        }
+    };
+
+    (NOTICE, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::NOTICE.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::NOTICE)
+        }
+    };
+
+    (INFO, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::INFO.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::INFO)
+        }
+    };
+
+    (LOG, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::LOG.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::LOG)
+        }
+    };
+
+    (DEBUG5, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::DEBUG5.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG5)
+        }
+    };
+
+    (DEBUG4, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::DEBUG4.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG4)
+        }
+    };
+
+    (DEBUG3, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::DEBUG3.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG3)
+        }
+    };
+
+    (DEBUG2, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::DEBUG2.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG2)
+        }
+    };
+
+    (DEBUG1, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $crate::elog::PgLogLevel::DEBUG1.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($crate::elog::PgLogLevel::DEBUG1)
+        }
+    };
+
+    ($loglevel:expr, $domain:expr, $errcode:expr, $message:expr $(, $detail:expr)? $(,)?) => {
+        if $loglevel.is_interesting() {
+            $crate::panic::ErrorReport::new($errcode, $crate::elog::IntoMessage::into_message($message), $crate::function_name!())
+                .set_domain($domain)
+                $(.set_detail($detail))?
+                .report($loglevel);
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PgLogLevel;
+
+    #[test]
+    fn log_levels_convert_from_their_values() {
+        for level in [
+            PgLogLevel::DEBUG5,
+            PgLogLevel::DEBUG4,
+            PgLogLevel::DEBUG3,
+            PgLogLevel::DEBUG2,
+            PgLogLevel::DEBUG1,
+            PgLogLevel::LOG,
+            PgLogLevel::LOG_SERVER_ONLY,
+            PgLogLevel::INFO,
+            PgLogLevel::NOTICE,
+            PgLogLevel::WARNING,
+            PgLogLevel::WARNING_CLIENT_ONLY,
+            PgLogLevel::ERROR,
+            PgLogLevel::FATAL,
+            #[cfg(feature = "pg19")]
+            PgLogLevel::FATAL_CLIENT_ONLY,
+            PgLogLevel::PANIC,
+        ] {
+            assert_eq!(PgLogLevel::from(level as isize), level);
+            assert_eq!(PgLogLevel::from(level as i32), level);
+        }
+    }
 }

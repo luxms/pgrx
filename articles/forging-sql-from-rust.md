@@ -1,6 +1,11 @@
 # Forging SQL from Rust
 <!-- Written 2021-09-20 -->
 
+> Historical note: this article describes the pre-`.pgrx_schema` schema-generation pipeline that
+> used `__pgrx_internals_*` functions, `pgrx_embed`, and runtime symbol execution. Current pgrx
+> emits NDJSON SQL entities into a linker section and `cargo-pgrx` reads that section directly
+> from the compiled extension library in a single pass.
+
 PostgreSQL offers an extension interface, and it's my belief that Rust is a fantastic language to write extensions for it. [Eric Ridge](https://twitter.com/zombodb) thought so too, and started [`pgrx`](https://github.com/pgcentralfoundation/pgrx/) awhile back. I've been working with him to improve the toolkit, and wanted to share about one of our latest hacks: improving the generation of extension SQL code to interface with Rust.
 
 This post is more on the advanced side, as it assumes knowledge of both Rust and PostgreSQL. We'll approach topics like foreign functions, dynamic linking, procedural macros, and linkers.
@@ -208,7 +213,7 @@ Here's some fun ideas we pondered (and, in some cases, tried):
 
 ## The (longish) short of it
 
-We're going to produce a binary during the build. We'll have macros output some foreign functions, then the binary will re-export and call them to build up a structure representing our extension. `cargo-pgrx pgrx schema`'s job will be to orcestrate that.
+We're going to produce a binary during the build. We'll have macros output some foreign functions, then the binary will re-export and call them to build up a structure representing our extension. `cargo-pgrx pgrx schema`'s job will be to orchestrate that.
 
 Roughly, we're slipping into the build process this way:
 
@@ -237,7 +242,7 @@ During the proc macro expansion process, we can append the [`proc_macro2::TokenS
 struct Floof { boof: usize }
 
 // We should extend the TokenStream with something like
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn __pgrx_internals_type_Floof()
 -> pgrx::datum::inventory::SqlGraphEntity {
     todo!()
@@ -253,7 +258,7 @@ pub fn floof_from_boof(boof: usize) -> Floof {
 }
 
 // We should extend the TokenStream with something like
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn __pgrx_internals_fn_floof_from_boof()
 -> pgrx::datum::inventory::SqlGraphEntity {
     todo!()
@@ -473,7 +478,7 @@ struct Floof { boof: usize }
 The above gets parsed and new tokens are quasi-quoted atop this template like this:
 
 ```rust
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn  #inventory_fn_name() -> pgrx::datum::inventory::SqlGraphEntity {
     let mut mappings = Default::default();
     <#name #ty_generics as pgrx::datum::WithTypeIds>::register_with_refs(
@@ -498,7 +503,7 @@ pub extern "C" fn  #inventory_fn_name() -> pgrx::datum::inventory::SqlGraphEntit
 The proc macro passes will make it into:
 
 ```rust
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn  __pgrx_internals_type_Floof() -> pgrx::datum::inventory::SqlGraphEntity {
     let mut mappings = Default::default();
     <Floof as pgrx::datum::WithTypeIds>::register_with_refs(
@@ -544,7 +549,7 @@ Types such as `Vec<T>` require a type to be `Sized`, `pgrx::datum::Array<T>` req
 ```rust
 // This doesn't work
 syn::parse_quote! {
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub extern "C" fn  #inventory_fn_name() -> pgrx::datum::inventory::SqlGraphEntity {
         let mut mappings = Default::default();
         #hypothetical_if_some_type_impls_sized_block {

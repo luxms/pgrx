@@ -15,6 +15,7 @@
 #![allow(clippy::perf)] // not a priority here
 use cargo_toml::Manifest;
 use clap::{Args, Parser, Subcommand};
+use glob::glob;
 use owo_colors::OwoColorize;
 use rustc_hash::{FxHashSet, FxHashSet as HashSet};
 use std::fs;
@@ -22,7 +23,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::{env, path::PathBuf};
-use toml_edit::{value, DocumentMut, Entry, Item};
+use toml_edit::{DocumentMut, Entry, Item, value};
 use walkdir::{DirEntry, WalkDir};
 
 #[derive(Parser)]
@@ -105,9 +106,8 @@ fn query_toml(query_args: &QueryCargoVersionArgs) {
     // default to <cwd>/pgrx-version-updater/Cargo.toml where <cwd> is assumed to be
     // the root of a PGRX checkout directory
     let filepath = match &query_args.file_path {
-        Some(path) => {
-            fullpath(path).expect(format!("Could not get full path for file: {path}").as_str())
-        }
+        Some(path) => fullpath(path)
+            .unwrap_or_else(|e| panic!("Could not get full path for file: {path}: {e:?}")),
         None => {
             let mut current_dir = env::current_dir().expect("Could not get current_dir!");
             current_dir.push("pgrx-version-updater/Cargo.toml");
@@ -117,11 +117,11 @@ fn query_toml(query_args: &QueryCargoVersionArgs) {
 
     // Open the Cargo.toml via toml_edit and parse it out.
     let data = fs::read_to_string(&filepath)
-        .expect(format!("Unable to open file at {}", filepath.display()).as_str());
+        .unwrap_or_else(|e| panic!("Unable to open file at {}: {e:?}", filepath.display()));
 
-    let doc = data.parse::<DocumentMut>().expect(
-        format!("File at location {} is an invalid Cargo.toml file", filepath.display()).as_str(),
-    );
+    let doc = data.parse::<DocumentMut>().unwrap_or_else(|e| {
+        panic!("File at location {} is an invalid Cargo.toml file: {e:?}", filepath.display())
+    });
 
     if let Some(package_version) = doc.get("package").and_then(|p| p.get("version")) {
         println!("{}", package_version.as_str().expect("Could not turn package version into str"));
@@ -154,13 +154,11 @@ fn update_files(args: &UpdateFilesArgs) {
     let updatable_package_names = workspace
         .members
         .iter()
-        .map(|s| {
-            let package_path = workspace_manifest_parent.join(format!("{s}/Cargo.toml"));
+        .flat_map(|member| workspace_member_manifest_paths(workspace_manifest_parent, member))
+        .map(|package_path| {
             Ok(Manifest::from_path(package_path)?
                 .package
-                .ok_or_else(|| {
-                    cargo_toml::Error::Other("expected package field in workspace member")
-                })?
+                .ok_or(cargo_toml::Error::Other("expected package field in workspace member"))?
                 .name)
         })
         .collect::<Result<FxHashSet<String>, cargo_toml::Error>>()
@@ -180,7 +178,8 @@ fn update_files(args: &UpdateFilesArgs) {
     let mut exclude_version_files = HashSet::default();
     for file in &args.exclude_from_version_change {
         exclude_version_files.insert(
-            fullpath(file).expect(format!("Could not get full path for file: {file}").as_str()),
+            fullpath(file)
+                .unwrap_or_else(|e| panic!("Could not get full path for file: {file}: {e:?}")),
         );
     }
 
@@ -191,9 +190,9 @@ fn update_files(args: &UpdateFilesArgs) {
         .filter_map(|v| v.ok())
     {
         if is_cargo_toml_file(&entry) {
-            let filepath = fullpath(entry.path()).expect(
-                format!("Could not get full path for file {}", entry.path().display()).as_str(),
-            );
+            let filepath = fullpath(entry.path()).unwrap_or_else(|e| {
+                panic!("Could not get full path for file {}: {e:?}", entry.path().display())
+            });
 
             let output = format!(
                 "{} Cargo.toml file at {}",
@@ -211,8 +210,8 @@ fn update_files(args: &UpdateFilesArgs) {
 
     // Loop through all files that are included for dependency updates via CLI params
     for file in &args.include_for_dep_updates {
-        let filepath =
-            fullpath(file).expect(format!("Could not get full path for file {file}").as_str());
+        let filepath = fullpath(file)
+            .unwrap_or_else(|e| panic!("Could not get full path for file {file}: {e:?}"));
 
         let output = format!(
             "{} Cargo.toml file at {} for processing",
@@ -248,12 +247,11 @@ fn update_files(args: &UpdateFilesArgs) {
         );
 
         let data = fs::read_to_string(&filepath)
-            .expect(format!("Unable to open file at {}", filepath.display()).as_str());
+            .unwrap_or_else(|e| panic!("Unable to open file at {}: {e:?}", filepath.display()));
 
-        let mut doc = data.parse::<DocumentMut>().expect(
-            format!("File at location {} is an invalid Cargo.toml file", filepath.display())
-                .as_str(),
-        );
+        let mut doc = data.parse::<DocumentMut>().unwrap_or_else(|e| {
+            panic!("File at location {} is an invalid Cargo.toml file: {e:?}", filepath.display())
+        });
 
         if exclude_version_files.contains(&filepath) {
             output.push_str(
@@ -263,10 +261,23 @@ fn update_files(args: &UpdateFilesArgs) {
                     .as_str(),
             )
         } else {
-            // Bump package version if we can
-            if let Some(package_version) = doc.get_mut("package").and_then(|p| p.get_mut("version"))
+            // Bump a literal package version. A crate with `version.workspace = true` gets
+            // the new version from the [workspace.package] bump below, so leave it inherited.
+            if let Some(package_version) = doc
+                .get_mut("package")
+                .and_then(|p| p.get_mut("version"))
+                .filter(|version| version.is_str())
             {
                 *package_version = value(args.update_version.clone());
+            }
+
+            // Also bump [workspace.package].version if present (e.g. the root Cargo.toml)
+            if let Some(workspace_package_version) = doc
+                .get_mut("workspace")
+                .and_then(|w| w.get_mut("package"))
+                .and_then(|p| p.get_mut("version"))
+            {
+                *workspace_package_version = value(args.update_version.clone());
             }
         }
 
@@ -372,6 +383,45 @@ fn update_files(args: &UpdateFilesArgs) {
     }
 }
 
+fn workspace_member_manifest_paths(workspace_root: &Path, member: &str) -> Vec<PathBuf> {
+    let member_path = workspace_root.join(member);
+    let has_glob = member.contains(['*', '?', '[', ']']);
+
+    if !has_glob {
+        return vec![member_path.join("Cargo.toml")];
+    }
+
+    let pattern = member_path.to_string_lossy().into_owned();
+    glob(&pattern)
+        .unwrap_or_else(|err| panic!("invalid workspace member glob `{member}`: {err}"))
+        .filter_map(|entry| match entry {
+            Ok(path) => workspace_member_manifest_path(&path),
+            Err(err) => {
+                eprintln!(
+                    "{} failed to expand workspace member glob `{member}`: {err}",
+                    "warning:".yellow()
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+fn workspace_member_manifest_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() && path.file_name().is_some_and(|name| name == "Cargo.toml") {
+        return Some(path.to_path_buf());
+    }
+
+    if path.is_dir() {
+        let manifest = path.join("Cargo.toml");
+        if manifest.is_file() {
+            return Some(manifest);
+        }
+    }
+
+    None
+}
+
 // Always return full path
 fn fullpath<P: AsRef<Path>>(test_path: P) -> Result<PathBuf, std::io::Error> {
     match test_path.as_ref() {
@@ -388,9 +438,9 @@ fn fullpath<P: AsRef<Path>>(test_path: P) -> Result<PathBuf, std::io::Error> {
 // Walkdir filter, ensure we don't traverse down a directory that should be ignored
 // e.g. .git/ and target/ directories should never be traversed.
 fn is_not_excluded_dir(entry: &DirEntry) -> bool {
-    let metadata = entry.metadata().expect(
-        format!("Could not get metadata for: {}", entry.file_name().to_string_lossy()).as_str(),
-    );
+    let metadata = entry.metadata().unwrap_or_else(|e| {
+        panic!("Could not get metadata for: {}: {e:?}", entry.file_name().to_string_lossy())
+    });
 
     if metadata.is_dir() {
         return !IGNORE_DIRS.contains(&entry.file_name().to_string_lossy().as_ref());
@@ -401,9 +451,9 @@ fn is_not_excluded_dir(entry: &DirEntry) -> bool {
 
 // Check if a specific DirEntry is named "Cargo.toml"
 fn is_cargo_toml_file(entry: &DirEntry) -> bool {
-    let metadata = entry.metadata().expect(
-        format!("Could not get metadata for: {}", entry.file_name().to_string_lossy()).as_str(),
-    );
+    let metadata = entry.metadata().unwrap_or_else(|e| {
+        panic!("Could not get metadata for: {}: {e:?}", entry.file_name().to_string_lossy())
+    });
 
     if metadata.is_file() {
         return entry.file_name().eq_ignore_ascii_case("Cargo.toml");

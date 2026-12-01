@@ -33,10 +33,6 @@ fn spi_return_query() -> Result<
     TableIterator<'static, (name!(oid, Option<pg_sys::Oid>), name!(name, Option<String>))>,
     spi::Error,
 > {
-    #[cfg(feature = "pg13")]
-    let query = "SELECT oid, relname::text || '-pg13' FROM pg_class";
-    #[cfg(feature = "pg14")]
-    let query = "SELECT oid, relname::text || '-pg14' FROM pg_class";
     #[cfg(feature = "pg15")]
     let query = "SELECT oid, relname::text || '-pg15' FROM pg_class";
     #[cfg(feature = "pg16")]
@@ -45,6 +41,8 @@ fn spi_return_query() -> Result<
     let query = "SELECT oid, relname::text || '-pg17' FROM pg_class";
     #[cfg(feature = "pg18")]
     let query = "SELECT oid, relname::text || '-pg18' FROM pg_class";
+    #[cfg(feature = "pg19")]
+    let query = "SELECT oid, relname::text || '-pg19' FROM pg_class";
 
     Spi::connect(|client| {
         client
@@ -90,7 +88,7 @@ fn spi_insert_title(title: &str) -> Result<Option<i64>, spi::Error> {
 #[pg_extern]
 fn spi_insert_title2(
     title: &str,
-) -> TableIterator<(name!(id, Option<i64>), name!(title, Option<String>))> {
+) -> TableIterator<'_, (name!(id, Option<i64>), name!(title, Option<String>))> {
     let tuple = Spi::get_two_with_args(
         "INSERT INTO spi.spi_example(title) VALUES ($1) RETURNING id, title",
         &[title.into()],

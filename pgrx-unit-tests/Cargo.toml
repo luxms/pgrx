@@ -1,0 +1,76 @@
+#LICENSE Portions Copyright 2019-2021 ZomboDB, LLC.
+#LICENSE
+#LICENSE Portions Copyright 2021-2023 Technology Concepts & Design, Inc.
+#LICENSE
+#LICENSE Portions Copyright 2023-2023 PgCentral Foundation, Inc. <contact@pgcentral.org>
+#LICENSE
+#LICENSE All rights reserved.
+#LICENSE
+#LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+
+[package]
+name = "pgrx-unit-tests"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Internal pgrx test extension"
+repository.workspace = true
+readme = "README.md"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+xid8 = ["pgrx/xid8", "pgrx-tests/xid8"]
+default = ["proptest"]
+pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
+pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
+pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
+pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
+pg_test = []
+proptest = ["dep:proptest", "pgrx-tests/proptest"]
+cshim = ["pgrx/cshim", "pgrx-tests/cshim"]
+no-schema-generation = [
+    "pgrx/no-schema-generation",
+    "pgrx-macros/no-schema-generation",
+    "pgrx-tests/no-schema-generation",
+]
+nightly = ["pgrx/nightly", "pgrx-tests/nightly"]
+
+[dependencies]
+pgrx-macros.workspace = true
+
+eyre.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+paste = "1"
+proptest = { version = "1", optional = true }
+rand = "0.10.3"
+
+[dependencies.pgrx]
+path = "../pgrx"
+default-features = false
+version = "=0.20.1"
+
+[dependencies.pgrx-tests]
+path = "../pgrx-tests"
+version = "=0.20.1"
+features = ["client"]
+
+[dev-dependencies]
+trybuild = "1.0.122"
+
+[lints.rust]
+unused_lifetimes = "deny"
+unsafe_op_in_unsafe_fn = "allow"
+
+[lints.clippy]
+used_underscore_binding = "deny"

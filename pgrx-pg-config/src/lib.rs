@@ -8,7 +8,7 @@
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
 //! Wrapper around Postgres' `pg_config` command-line tool
-use eyre::{eyre, WrapErr};
+use eyre::{WrapErr, eyre};
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
 use thiserror::Error;
-use url::Url;
 
 mod decoding;
 
@@ -61,6 +60,7 @@ pub fn get_c_locale_flags() -> &'static [&'static str] {
 // most sense. In this case, it made the most sense to put them into this
 // pgrx-pg-config crate. That doesn't mean they can't be moved at a later date.
 mod path_methods;
+use path_methods::find_executable_in_path;
 pub use path_methods::{get_target_dir, prefix_path};
 
 use crate::decoding::decode_from_bytes;
@@ -76,10 +76,10 @@ pub enum PgMinorVersion {
 impl Display for PgMinorVersion {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            PgMinorVersion::Latest => write!(f, ".LATEST"),
-            PgMinorVersion::Release(v) => write!(f, ".{v}"),
-            PgMinorVersion::Beta(v) => write!(f, "beta{v}"),
-            PgMinorVersion::Rc(v) => write!(f, "rc{v}"),
+            Self::Latest => write!(f, ".LATEST"),
+            Self::Release(v) => write!(f, ".{v}"),
+            Self::Beta(v) => write!(f, "beta{v}"),
+            Self::Rc(v) => write!(f, "rc{v}"),
         }
     }
 }
@@ -87,10 +87,8 @@ impl Display for PgMinorVersion {
 impl PgMinorVersion {
     fn version(&self) -> Option<u16> {
         match self {
-            PgMinorVersion::Latest => None,
-            PgMinorVersion::Release(v) | PgMinorVersion::Beta(v) | PgMinorVersion::Rc(v) => {
-                Some(*v)
-            }
+            Self::Latest => None,
+            Self::Release(v) | Self::Beta(v) | Self::Rc(v) => Some(*v),
         }
     }
 }
@@ -99,12 +97,13 @@ impl PgMinorVersion {
 pub struct PgVersion {
     pub major: u16,
     pub minor: PgMinorVersion,
-    pub url: Option<Url>,
+    /// Where `cargo pgrx init` downloads this version's source (or, on Windows, binaries).
+    pub url: Option<String>,
 }
 
 impl PgVersion {
-    pub const fn new(major: u16, minor: PgMinorVersion, url: Option<Url>) -> PgVersion {
-        PgVersion { major, minor, url }
+    pub const fn new(major: u16, minor: PgMinorVersion, url: Option<String>) -> Self {
+        Self { major, minor, url }
     }
 
     pub fn minor(&self) -> Option<u16> {
@@ -126,6 +125,7 @@ pub struct PgConfig {
     known_props: Option<BTreeMap<String, String>>,
     base_port: u16,
     base_testing_port: u16,
+    test_port_override: Option<u16>,
 }
 
 impl Display for PgConfig {
@@ -136,79 +136,106 @@ impl Display for PgConfig {
 
 impl Default for PgConfig {
     fn default() -> Self {
-        PgConfig {
+        Self {
             overidded_major_version: None,
             version: None,
             pg_config: None,
             known_props: None,
             base_port: BASE_POSTGRES_PORT_NO,
             base_testing_port: BASE_POSTGRES_TESTING_PORT_NO,
+            test_port_override: None,
         }
     }
 }
 
 impl From<PgVersion> for PgConfig {
     fn from(version: PgVersion) -> Self {
-        PgConfig { version: Some(version), pg_config: None, ..Default::default() }
+        Self { version: Some(version), pg_config: None, ..Default::default() }
     }
 }
 
 impl PgConfig {
     pub fn new(pg_config: PathBuf, base_port: u16, base_testing_port: u16) -> Self {
-        PgConfig {
+        Self {
             overidded_major_version: None,
             version: None,
             pg_config: Some(pg_config),
             known_props: None,
             base_port,
             base_testing_port,
+            test_port_override: None,
         }
     }
 
     pub fn new_with_defaults(pg_config: PathBuf) -> Self {
-        PgConfig {
-            overidded_major_version: None,
-            version: None,
-            pg_config: Some(pg_config),
-            known_props: None,
-            base_port: BASE_POSTGRES_PORT_NO,
-            base_testing_port: BASE_POSTGRES_TESTING_PORT_NO,
+        let mut config = Self::new(pg_config, BASE_POSTGRES_PORT_NO, BASE_POSTGRES_TESTING_PORT_NO);
+        // Explicit --pg-config and PGRX_PG_CONFIG_PATH builds must retain an override
+        // registered by init, but neither requires an existing pgrx configuration.
+        if let Ok(path) = Pgrx::config_toml()
+            && let Ok(contents) = std::fs::read_to_string(path)
+            && let Ok(saved) = toml::from_str::<ConfigToml>(&contents)
+        {
+            config.apply_config_override(&saved);
+        }
+        config
+    }
+
+    fn apply_config_override(&mut self, saved: &ConfigToml) {
+        for entry in saved.configs.values() {
+            if let ConfigEntry::New(entry) = entry
+                && self.pg_config.as_ref() == Some(&entry.path)
+            {
+                self.override_major_version(entry.overrided_version);
+                break;
+            }
         }
     }
 
     pub fn from_path() -> Self {
-        let path =
-            pathsearch::find_executable_in_path("pg_config").unwrap_or_else(|| "pg_config".into());
+        let path = find_executable_in_path("pg_config").unwrap_or_else(|| "pg_config".into());
         Self::new_with_defaults(path)
     }
 
     /// Construct a new [`PgConfig`] from the set of environment variables that are prefixed with
     /// `PGRX_PG_CONFIG_`.
     ///
-    /// It also requires that the `PGRX_PG_CONFIG_AS_ENV` variable be set to some value that isn't
-    /// the string `"false"`.
+    /// It also requires that `PGRX_PG_CONFIG_AS_ENV` be set to exactly `"true"`.
     pub fn from_env() -> eyre::Result<Self> {
         if !Self::is_in_environment() {
             Err(eyre::eyre!("`PgConfig` not described in the environment"))
         } else {
-            const PREFIX: &str = "PGRX_PG_CONFIG_";
-
-            let mut known_props = BTreeMap::new();
-            for (k, v) in std::env::vars().filter(|(k, _)| k.starts_with(PREFIX)) {
-                // reformat the key to look like an argument option to `pg_config`
-                let prop = format!("--{}", k.trim_start_matches(PREFIX).to_lowercase());
-                known_props.insert(prop, v);
-            }
-
-            Ok(Self {
-                overidded_major_version: None,
-                version: None,
-                pg_config: None,
-                known_props: Some(known_props),
-                base_port: 0,
-                base_testing_port: 0,
-            })
+            Ok(Self::from_properties(std::env::vars().filter_map(|(name, value)| {
+                Some((name.strip_prefix("PGRX_PG_CONFIG_")?.to_lowercase(), value))
+            })))
         }
+    }
+
+    /// Describe an installation by the values its `pg_config` would print, without running a
+    /// program. Each name is a `pg_config` option without its dashes, such as `pkglibdir`.
+    /// Asking for a property that was not given is an error.
+    pub fn from_properties<N: AsRef<str>, V: Into<String>>(
+        properties: impl IntoIterator<Item = (N, V)>,
+    ) -> Self {
+        let known_props = properties
+            .into_iter()
+            .map(|(name, value)| (format!("--{}", name.as_ref()), value.into()))
+            .collect();
+        Self {
+            overidded_major_version: None,
+            version: None,
+            pg_config: None,
+            known_props: Some(known_props),
+            base_port: 0,
+            base_testing_port: 0,
+            test_port_override: None,
+        }
+    }
+
+    /// The values of an installation that is described rather than queried, by `pg_config`
+    /// option name without its dashes. `None` for a `pg_config` program.
+    pub fn properties(&self) -> Option<impl Iterator<Item = (&str, &str)>> {
+        let properties = self.known_props.as_ref()?;
+        Some(properties.iter().map(|(name, value)| (name.trim_start_matches('-'), value.as_str())))
     }
 
     pub fn is_in_environment() -> bool {
@@ -293,7 +320,23 @@ impl PgConfig {
 
     pub fn get_version(&self) -> eyre::Result<PgVersion> {
         let version_string = self.run("--version")?;
-        let (major, minor) = Self::parse_version_str(&version_string)?;
+        let (major, minor) = match Self::parse_version_str(&version_string) {
+            Ok(version) => version,
+            Err(e) => {
+                if let Some(path) = self.path()
+                    && let Some(file_name) = path.file_name()
+                    && !file_name.to_string_lossy().contains("pg_config")
+                {
+                    // shouldn't this path be named pg_config?
+                    return Err(e).wrap_err(format!(
+                        "path apparently not to pg_config binary: {}",
+                        path.display()
+                    ));
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         Ok(PgVersion::new(major, minor, None))
     }
 
@@ -327,9 +370,9 @@ impl PgConfig {
         }
     }
 
-    pub fn url(&self) -> Option<&Url> {
+    pub fn url(&self) -> Option<&str> {
         match &self.version {
-            Some(version) => version.url.as_ref(),
+            Some(version) => version.url.as_deref(),
             None => None,
         }
     }
@@ -339,7 +382,16 @@ impl PgConfig {
     }
 
     pub fn test_port(&self) -> eyre::Result<u16> {
-        Ok(self.base_testing_port + self.major_version()?)
+        match self.test_port_override {
+            Some(port) => Ok(port),
+            None => Ok(self.base_testing_port + self.major_version()?),
+        }
+    }
+
+    /// Return a clone of this config that always returns `port` from [`test_port()`](Self::test_port).
+    pub fn with_test_port(mut self, port: u16) -> Self {
+        self.test_port_override = Some(port);
+        self
     }
 
     pub fn host(&self) -> &'static str {
@@ -390,14 +442,26 @@ impl PgConfig {
         Ok(path)
     }
 
+    /// Where this installation keeps `pg_regress`.
+    ///
+    /// A build made with PostgreSQL's makefiles or with Meson installs it beside the PGXS
+    /// makefiles. A Windows build of PostgreSQL 16 or earlier, made with the MSVC scripts,
+    /// has no PGXS directory and installs it in the bin directory.
     pub fn pg_regress_path(&self) -> eyre::Result<PathBuf> {
+        let name = format!("pg_regress{EXE_SUFFIX}");
         let mut pgxs_path = self.pgxs_path()?;
         pgxs_path.pop(); // pop the `pgxs.mk` file at the end
         pgxs_path.pop(); // pop the `makefiles` directory in which it lives
         let mut pgregress_path = pgxs_path;
         pgregress_path.push("test");
         pgregress_path.push("regress");
-        pgregress_path.push("pg_regress");
+        pgregress_path.push(&name);
+        if !pgregress_path.is_file() {
+            let in_bin_dir = self.bin_dir()?.join(&name);
+            if in_bin_dir.is_file() {
+                return Ok(in_bin_dir);
+            }
+        }
         Ok(pgregress_path)
     }
 
@@ -461,20 +525,46 @@ impl PgConfig {
         Ok(self.run("--cppflags")?.into())
     }
 
+    /// Compiler flags recorded by the selected PostgreSQL installation.
+    /// Macro inspection and native adapter compilation reuse these arithmetic and ABI options
+    /// so generated Rust follows the same C invocation profile as the installed server.
+    pub fn cflags(&self) -> eyre::Result<OsString> {
+        Ok(self.run("--cflags")?.into())
+    }
+
+    /// Read historical compiler flags when the selected metadata actually contains that property.
+    /// Explicit AS_ENV configurations may omit CFLAGS while still describing a usable current
+    /// binding invocation. Only that owned absence returns `None`; subprocess errors remain errors,
+    /// and successful empty or `not recorded` values remain available for callers to classify.
+    pub fn optional_cflags(&self) -> eyre::Result<Option<OsString>> {
+        if let Some(properties) = &self.known_props {
+            return Ok(properties.get("--cflags").map(OsString::from));
+        }
+        let bytes = self.run_subprocess("--cflags")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Ok(Some(OsString::from_vec(bytes.trim_ascii().to_vec())))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Some(decode_from_bytes(&bytes).trim().into()))
+        }
+    }
+
     pub fn extension_dir(&self) -> eyre::Result<PathBuf> {
         let mut path = self.sharedir()?;
         path.push("extension");
         Ok(path)
     }
 
+    /// Read a pg_config property from recorded metadata or a successful subprocess; reject
+    /// partial stdout on failure so macro profiles cannot use incomplete flags.
     fn run(&self, arg: &str) -> eyre::Result<String> {
-        if self.known_props.is_some() {
+        if let Some(known_props) = &self.known_props {
             // we have some known properties, so use them.  We'll return an `ErrorKind::InvalidData`
             // if the caller asks for a property we don't have
-            Ok(self
-                .known_props
-                .as_ref()
-                .unwrap()
+            Ok(known_props
                 .get(arg)
                 .ok_or_else(|| {
                     std::io::Error::new(
@@ -484,14 +574,29 @@ impl PgConfig {
                 })
                 .cloned()?)
         } else {
-            // we don't have any known properties, so fall through to asking the `pg_config`
-            // that's either in the environment or on the PATH
-            let pg_config = self.pg_config.clone().unwrap_or_else(|| {
-                std::env::var("PG_CONFIG").unwrap_or_else(|_| "pg_config".to_string()).into()
-            });
+            let stdout = self.run_subprocess(arg)?;
+            Ok(decode_from_bytes(&stdout).trim().to_string())
+        }
+    }
 
-            match Command::new(&pg_config).arg(arg).output() {
-                Ok(output) => Ok(decode_from_bytes(&output.stdout).trim().to_string()),
+    /// Keep subprocess status handling shared while allowing compiler flags to retain native Unix
+    /// bytes until their consumer explicitly validates the required UTF-8 argument interface.
+    fn run_subprocess(&self, arg: &str) -> eyre::Result<Vec<u8>> {
+        let pg_config = self.pg_config.clone().unwrap_or_else(|| {
+            std::env::var("PG_CONFIG").unwrap_or_else(|_| "pg_config".to_string()).into()
+        });
+
+        match Command::new(&pg_config).arg(arg).output() {
+                Ok(output) if output.status.success() => {
+                    Ok(output.stdout)
+                }
+                Ok(output) => Err(eyre::eyre!(
+                    "{} {} failed ({}): {}",
+                    pg_config.display(),
+                    arg,
+                    output.status,
+                    decode_from_bytes(&output.stderr).trim(),
+                )),
                 Err(e) => match e.kind() {
                     ErrorKind::NotFound => Err(e).wrap_err_with(|| {
                         let pg_config_str = pg_config.display().to_string();
@@ -510,7 +615,6 @@ impl PgConfig {
                     _ => Err(e.into()),
                 },
             }
-        }
     }
 }
 
@@ -533,11 +637,14 @@ impl Default for Pgrx {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ConfigToml {
-    pub configs: HashMap<String, ConfigEntry>,
+    // scalar values must be declared (and thus serialized) before the `configs` table,
+    // otherwise `toml::to_string` fails with "values must be emitted before tables"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_testing_port: Option<u16>,
+    #[serde(default)]
+    pub configs: HashMap<String, ConfigEntry>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -561,11 +668,7 @@ pub enum PgConfigSelector<'a> {
 
 impl<'a> PgConfigSelector<'a> {
     pub fn new(label: &'a str) -> Self {
-        if label == "all" {
-            PgConfigSelector::All
-        } else {
-            PgConfigSelector::Specific(label)
-        }
+        if label == "all" { PgConfigSelector::All } else { PgConfigSelector::Specific(label) }
     }
 }
 
@@ -583,12 +686,8 @@ pub enum PgrxHomeError {
 impl From<PgrxHomeError> for std::io::Error {
     fn from(value: PgrxHomeError) -> Self {
         match value {
-            PgrxHomeError::NoHomeDirectory => {
-                std::io::Error::new(ErrorKind::NotFound, value.to_string())
-            }
-            PgrxHomeError::MissingPgrxHome(_) => {
-                std::io::Error::new(ErrorKind::NotFound, value.to_string())
-            }
+            PgrxHomeError::NoHomeDirectory => Self::new(ErrorKind::NotFound, value.to_string()),
+            PgrxHomeError::MissingPgrxHome(_) => Self::new(ErrorKind::NotFound, value.to_string()),
             PgrxHomeError::IoError(e) => e,
         }
     }
@@ -596,20 +695,20 @@ impl From<PgrxHomeError> for std::io::Error {
 
 impl Pgrx {
     pub fn new(base_port: u16, base_testing_port: u16) -> Self {
-        Pgrx { pg_configs: vec![], base_port, base_testing_port }
+        Self { pg_configs: vec![], base_port, base_testing_port }
     }
 
     pub fn from_config() -> eyre::Result<Self> {
         match std::env::var("PGRX_PG_CONFIG_PATH") {
             Ok(pg_config) => {
                 // we have an environment variable that tells us the pg_config to use
-                let mut pgrx = Pgrx::default();
-                pgrx.push(PgConfig::new(pg_config.into(), pgrx.base_port, pgrx.base_testing_port));
+                let mut pgrx = Self::default();
+                pgrx.push(Self::supported_config(PgConfig::new_with_defaults(pg_config.into()))?);
                 Ok(pgrx)
             }
             Err(_) => {
                 // we'll get what we need from cargo-pgrx' config.toml file
-                let path = Pgrx::config_toml()?;
+                let path = Self::config_toml()?;
                 if !path.try_exists()? {
                     return Err(eyre!(
                         "{} not found.  Have you run `{}` yet?",
@@ -619,38 +718,47 @@ impl Pgrx {
                 };
 
                 match toml::from_str::<ConfigToml>(&std::fs::read_to_string(&path)?) {
-                    Ok(configs) => {
-                        let mut pgrx = Pgrx::new(
-                            configs.base_port.unwrap_or(BASE_POSTGRES_PORT_NO),
-                            configs.base_testing_port.unwrap_or(BASE_POSTGRES_TESTING_PORT_NO),
-                        );
-
-                        for (_, v) in configs.configs {
-                            let pg_config = match v {
-                                ConfigEntry::Old(path) => {
-                                    PgConfig::new(path, pgrx.base_port, pgrx.base_testing_port)
-                                }
-                                ConfigEntry::New(toml) => {
-                                    let mut pg_config = PgConfig::new(
-                                        toml.path,
-                                        pgrx.base_port,
-                                        pgrx.base_testing_port,
-                                    );
-                                    pg_config.override_major_version(toml.overrided_version);
-                                    pg_config
-                                }
-                            };
-
-                            pgrx.push(pg_config);
-                        }
-                        Ok(pgrx)
-                    }
+                    Ok(configs) => Ok(Self::from_config_toml(configs)),
                     Err(e) => {
                         Err(e).wrap_err_with(|| format!("Could not read `{}`", path.display()))
                     }
                 }
             }
         }
+    }
+
+    fn from_config_toml(configs: ConfigToml) -> Self {
+        let mut pgrx = Self::new(
+            configs.base_port.unwrap_or(BASE_POSTGRES_PORT_NO),
+            configs.base_testing_port.unwrap_or(BASE_POSTGRES_TESTING_PORT_NO),
+        );
+
+        for (label, entry) in configs.configs {
+            // Ignore retired installations before querying potentially stale pg_config paths.
+            if pgrx.is_feature_flag(&label) {
+                let config = match entry {
+                    ConfigEntry::Old(path) => {
+                        PgConfig::new(path, pgrx.base_port, pgrx.base_testing_port)
+                    }
+                    ConfigEntry::New(config) => {
+                        let mut pg =
+                            PgConfig::new(config.path, pgrx.base_port, pgrx.base_testing_port);
+                        pg.override_major_version(config.overrided_version);
+                        pg
+                    }
+                };
+                pgrx.push(config);
+            }
+        }
+        pgrx
+    }
+
+    fn supported_config(pg_config: PgConfig) -> eyre::Result<PgConfig> {
+        let major = pg_config.major_version()?;
+        if !is_supported_major_version(major) {
+            return Err(eyre!("Postgres `pg{major}` is not supported by pgrx"));
+        }
+        Ok(pg_config)
     }
 
     pub fn push(&mut self, pg_config: PgConfig) {
@@ -660,11 +768,13 @@ impl Pgrx {
     /// Returns an iterator of all "configured" `PgConfig`s we know about.
     ///
     /// If the `which` argument is [`PgConfigSelector::All`] **and** the environment variable
-    /// `PGRX_PG_CONFIG_AS_ENV` is set to a value that isn't `"false"`then this function will return
+    /// `PGRX_PG_CONFIG_AS_ENV` is set to exactly `"true"`, this function will return
     /// a one-element iterator that represents that single "pg_config".
     ///
-    /// Otherwise, we'll follow the rules of [`PgConfigSelector::All`] being everything in `$PGRX_HOME/config.toml`,
-    /// [`PgConfigSelector::Specific`] being that specific version from `$PGRX_HOME/config.toml`, and
+    /// Otherwise, we'll follow the rules of [`PgConfigSelector::All`] being supported versions
+    /// in `$PGRX_HOME/config.toml`,
+    /// [`PgConfigSelector::Specific`] being that specific version from
+    /// `$PGRX_HOME/config.toml`, and
     /// [`PgConfigSelector::Environment`] being the one described in the environment.
     pub fn iter(
         &self,
@@ -672,7 +782,7 @@ impl Pgrx {
     ) -> impl std::iter::Iterator<Item = eyre::Result<PgConfig>> {
         match (which, PgConfig::is_in_environment()) {
             (PgConfigSelector::All, true) | (PgConfigSelector::Environment, _) => {
-                vec![PgConfig::from_env()].into_iter()
+                vec![PgConfig::from_env().and_then(Self::supported_config)].into_iter()
             }
 
             (PgConfigSelector::All, _) => {
@@ -683,13 +793,20 @@ impl Pgrx {
                         .cmp(&b.major_version().expect("no major version"))
                 });
 
-                configs.into_iter().map(|c| Ok(c.clone())).collect::<Vec<_>>().into_iter()
+                configs
+                    .into_iter()
+                    .map(|c| Self::supported_config(c.clone()))
+                    .collect::<Vec<_>>()
+                    .into_iter()
             }
             (PgConfigSelector::Specific(label), _) => vec![self.get(label)].into_iter(),
         }
     }
 
     pub fn get(&self, label: &str) -> eyre::Result<PgConfig> {
+        if !self.is_feature_flag(label) {
+            return Err(eyre!("Postgres `{label}` is not supported by pgrx"));
+        }
         for pg_config in self.pg_configs.iter() {
             if pg_config.label()? == label {
                 return Ok(pg_config.clone());
@@ -699,7 +816,7 @@ impl Pgrx {
     }
 
     /// Returns true if the specified `label` represents a Postgres version number feature flag,
-    /// such as `pg14` or `pg15`
+    /// such as `pg15` or `pg16`
     pub fn is_feature_flag(&self, label: &str) -> bool {
         for pgver in SUPPORTED_VERSIONS() {
             if label == format!("pg{}", pgver.major) {
@@ -712,7 +829,7 @@ impl Pgrx {
     pub fn home() -> Result<PathBuf, PgrxHomeError> {
         let pgrx_home = std::env::var("PGRX_HOME").map_or_else(
             |_| {
-                let mut pgrx_home = match home::home_dir() {
+                let mut pgrx_home = match std::env::home_dir() {
                     Some(home) => home,
                     None => return Err(PgrxHomeError::NoHomeDirectory),
                 };
@@ -733,7 +850,8 @@ impl Pgrx {
     /// Get the postmaster stub directory
     ///
     /// We isolate postmaster stubs to an independent directory instead of alongside the postmaster
-    /// because in the case of `cargo pgrx install` the `pg_config` may not necessarily be one managed
+    /// because in the case of `cargo pgrx install` the `pg_config` may not necessarily be one
+    /// managed
     /// by pgrx.
     pub fn postmaster_stub_dir() -> Result<PathBuf, std::io::Error> {
         let mut stub_dir = Self::home()?;
@@ -742,7 +860,7 @@ impl Pgrx {
     }
 
     pub fn config_toml() -> Result<PathBuf, std::io::Error> {
-        let mut path = Pgrx::home()?;
+        let mut path = Self::home()?;
         path.push("config.toml");
         Ok(path)
     }
@@ -751,26 +869,45 @@ impl Pgrx {
 #[allow(non_snake_case)]
 pub fn SUPPORTED_VERSIONS() -> Vec<PgVersion> {
     vec![
-        PgVersion::new(13, PgMinorVersion::Latest, None),
-        PgVersion::new(14, PgMinorVersion::Latest, None),
         PgVersion::new(15, PgMinorVersion::Latest, None),
         PgVersion::new(16, PgMinorVersion::Latest, None),
         PgVersion::new(17, PgMinorVersion::Latest, None),
-        PgVersion::new(
-            18,
-            PgMinorVersion::Beta(1),
-            Some(
-                Url::parse(
-                    "https://ftp.postgresql.org/pub/source/v18beta1/postgresql-18beta1.tar.bz2",
-                )
-                .expect("malformed pg18beta1 url"),
-            ),
-        ),
+        PgVersion::new(18, PgMinorVersion::Latest, None),
+        PgVersion::new(19, PgMinorVersion::Latest, None),
     ]
 }
 
 pub fn is_supported_major_version(v: u16) -> bool {
     SUPPORTED_VERSIONS().into_iter().any(|pgver| pgver.major == v)
+}
+/// The name of the operating-system account running this process, which is the role and
+/// superuser name PostgreSQL's own tools use by default.
+///
+/// PostgreSQL role names are case-sensitive, so this is the account name as the operating
+/// system records it. On Windows the `USERNAME` environment variable can differ from it in
+/// case: an SSH session has `administrator` where the account is `Administrator`, so a
+/// client that trusts the variable cannot connect to a cluster that `initdb` created.
+pub fn os_user_name() -> eyre::Result<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use winapi::um::winbase::GetUserNameW;
+        // UNLEN, the longest user name, is 256 characters; the buffer also holds the NUL.
+        let mut name = [0_u16; 257];
+        let mut length = name.len() as u32;
+        // SAFETY: `name` is writable for `length` UTF-16 units and `length` is a valid,
+        // initialized count that the call updates to the units written, including the NUL.
+        let succeeded = unsafe { GetUserNameW(name.as_mut_ptr(), &mut length) } != 0;
+        if !succeeded {
+            return Err(std::io::Error::last_os_error())
+                .wrap_err("could not read the operating-system user name");
+        }
+        let name = name.get(..(length as usize).saturating_sub(1)).unwrap_or_default();
+        String::from_utf16(name).wrap_err("the operating-system user name is not valid UTF-16")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var("USER").wrap_err("the `USER` environment variable is unset or not UTF-8")
+    }
 }
 
 pub fn createdb(
@@ -866,6 +1003,7 @@ pub fn dropdb(
         } else {
             pg_config.port()?.to_string()
         })
+        .arg("--force")
         .arg(dbname)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -931,6 +1069,43 @@ fn does_db_exist(pg_config: &PgConfig, dbname: &str) -> eyre::Result<bool> {
 }
 
 #[test]
+fn config_ignores_retired_installations_without_querying_their_paths() {
+    let supported_path = PathBuf::from("unused-pg15-pg-config");
+    let configs = ConfigToml {
+        base_port: Some(30000),
+        base_testing_port: Some(33000),
+        configs: HashMap::from([
+            ("pg13".into(), ConfigEntry::Old(PathBuf::from("missing-pg13-pg-config"))),
+            ("pg14".into(), ConfigEntry::Old(PathBuf::from("missing-pg14-pg-config"))),
+            ("pg15".into(), ConfigEntry::Old(supported_path.clone())),
+        ]),
+    };
+
+    let pgrx = Pgrx::from_config_toml(configs);
+    assert_eq!(pgrx.pg_configs.len(), 1);
+    assert_eq!(pgrx.pg_configs[0].path(), Some(supported_path));
+    assert_eq!(pgrx.pg_configs[0].base_port, 30000);
+    assert_eq!(pgrx.pg_configs[0].base_testing_port, 33000);
+    for label in ["pg13", "pg14"] {
+        let err = pgrx.get(label).expect_err("retired labels must fail before querying paths");
+        assert!(err.to_string().contains("not supported"));
+    }
+}
+
+#[test]
+fn selected_configs_require_a_supported_major_version() {
+    for major in [13, 14] {
+        let config = PgConfig::from(PgVersion::new(major, PgMinorVersion::Release(1), None));
+        let err = Pgrx::supported_config(config).expect_err("retired major should be rejected");
+        assert!(err.to_string().contains("not supported"));
+    }
+    for major in 15..=19 {
+        let config = PgConfig::from(PgVersion::new(major, PgMinorVersion::Release(1), None));
+        assert_eq!(Pgrx::supported_config(config).unwrap().major_version().unwrap(), major);
+    }
+}
+
+#[test]
 fn parse_version() {
     // Check some valid version strings
     let versions = [
@@ -953,13 +1128,119 @@ fn parse_version() {
     // Check some invalid version strings
     let _ = PgConfig::parse_version_str("10.22").expect_err("Parsed invalid version string");
     let _ =
-        PgConfig::parse_version_str("PostgresSQL 10").expect_err("Parsed invalid version string");
+        PgConfig::parse_version_str("PostgreSQL 10").expect_err("Parsed invalid version string");
     let _ =
-        PgConfig::parse_version_str("PostgresSQL 10.").expect_err("Parsed invalid version string");
+        PgConfig::parse_version_str("PostgreSQL 10.").expect_err("Parsed invalid version string");
     let _ =
-        PgConfig::parse_version_str("PostgresSQL 12.f").expect_err("Parsed invalid version string");
+        PgConfig::parse_version_str("PostgreSQL 12.f").expect_err("Parsed invalid version string");
     let _ =
-        PgConfig::parse_version_str("PostgresSQL .53").expect_err("Parsed invalid version string");
+        PgConfig::parse_version_str("PostgreSQL .53").expect_err("Parsed invalid version string");
+}
+
+/// Explicitly absent AS_ENV CFLAGS remain distinct from present empty or recorded metadata.
+#[test]
+fn optional_compiler_flags_preserve_owned_property_absence() {
+    let mut config = PgConfig { known_props: Some(BTreeMap::new()), ..PgConfig::default() };
+    assert_eq!(config.optional_cflags().unwrap(), None);
+    for flags in ["", "not recorded", "/IC:\\postgres\\include /O2"] {
+        config.known_props.as_mut().unwrap().insert("--cflags".into(), flags.into());
+        assert_eq!(config.optional_cflags().unwrap(), Some(OsString::from(flags)));
+    }
+}
+
+/// Recorded flags retain their exact quoting, while the strict query still rejects absent metadata.
+#[test]
+fn compiler_flags_from_known_properties_preserve_the_recorded_value() {
+    let flags = "-O2 -fwrapv -isysroot '/sdk with spaces'";
+    let config = PgConfig {
+        known_props: Some(BTreeMap::from([("--cflags".into(), flags.into())])),
+        ..PgConfig::default()
+    };
+    assert_eq!(config.cflags().unwrap(), OsString::from(flags));
+    assert!(
+        PgConfig { known_props: Some(BTreeMap::new()), ..PgConfig::default() }.cflags().is_err()
+    );
+}
+
+/// Runs `query` against a pg_config that is the shell script `script`.
+///
+/// Tests run on parallel threads. A process forked by one test keeps every file another test
+/// has open for writing until it execs, and executing such a file fails with ETXTBSY on Linux.
+/// A short-lived shell writes the script, so this process never holds a descriptor that a
+/// concurrently forked child could inherit.
+#[cfg(all(test, unix))]
+fn with_pg_config_script<T>(script: &str, query: impl FnOnce(PgConfig) -> T) -> T {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "pgrx-pg-config-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let status = Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 700 "$1""#, "sh"])
+        .arg(&path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not write {}", path.display());
+    let result = query(PgConfig::new_with_defaults(path.clone()));
+    std::fs::remove_file(path).unwrap();
+    result
+}
+
+/// Preserve invalid native Unix flag bytes for explicit rejection by UTF-8 compiler consumers.
+#[cfg(unix)]
+#[test]
+fn optional_compiler_flags_do_not_lossily_rewrite_native_bytes() {
+    let flags = with_pg_config_script("#!/bin/sh\nprintf '\\377\\n'\n", |config| {
+        config.optional_cflags().unwrap().unwrap()
+    });
+    assert!(flags.to_str().is_none(), "invalid bytes must remain unavailable as UTF-8 flags");
+}
+
+/// Checks that a failing pg_config reports its status and stderr without accepting partial
+/// stdout as compiler flags.
+#[cfg(unix)]
+#[test]
+fn failed_pg_config_queries_do_not_accept_partial_stdout() {
+    let result = with_pg_config_script(
+        "#!/bin/sh\nprintf 'partial flags\\n'\nprintf 'query failed\\n' >&2\nexit 7\n",
+        |config| config.cflags(),
+    );
+    let error = result.expect_err("nonzero pg_config status must reject its stdout").to_string();
+    assert!(error.contains("--cflags"), "{error}");
+    assert!(error.contains("7"), "{error}");
+    assert!(error.contains("query failed"), "{error}");
+    assert!(!error.contains("partial flags"), "{error}");
+}
+
+#[test]
+fn described_properties_answer_without_a_program() -> eyre::Result<()> {
+    let pg_config = PgConfig::from_properties([
+        ("version", "PostgreSQL 18.7"),
+        ("includedir-server", "/target/include/server"),
+        ("pkglibdir", "/usr/lib/postgresql/18/lib"),
+    ]);
+    assert!(!pg_config.is_real());
+    assert_eq!(pg_config.major_version()?, 18);
+    assert_eq!(pg_config.includedir_server()?, PathBuf::from("/target/include/server"));
+    assert_eq!(pg_config.pkglibdir()?, PathBuf::from("/usr/lib/postgresql/18/lib"));
+    let error = pg_config.sharedir().unwrap_err().to_string();
+    assert!(error.contains("no known property named --sharedir"), "{error}");
+    let mut properties: Vec<_> = pg_config.properties().unwrap().collect();
+    properties.sort();
+    assert_eq!(
+        properties,
+        [
+            ("includedir-server", "/target/include/server"),
+            ("pkglibdir", "/usr/lib/postgresql/18/lib"),
+            ("version", "PostgreSQL 18.7"),
+        ]
+    );
+    assert!(PgConfig::from_path().properties().is_none());
+    Ok(())
 }
 
 #[test]
@@ -968,11 +1249,14 @@ fn from_empty_env() -> eyre::Result<()> {
     let pg_config = PgConfig::from_env();
     assert!(pg_config.is_err());
 
-    // but now we can
-    std::env::set_var("PGRX_PG_CONFIG_AS_ENV", "true");
-    std::env::set_var("PGRX_PG_CONFIG_VERSION", "PostgresSQL 15.1");
-    std::env::set_var("PGRX_PG_CONFIG_INCLUDEDIR-SERVER", "/path/to/server/headers");
-    std::env::set_var("PGRX_PG_CONFIG_CPPFLAGS", "some cpp flags");
+    // SAFETY: set_var in 2024th edition requires unsafe due to sync issues
+    unsafe {
+        // but now we can
+        std::env::set_var("PGRX_PG_CONFIG_AS_ENV", "true");
+        std::env::set_var("PGRX_PG_CONFIG_VERSION", "PostgreSQL 15.1");
+        std::env::set_var("PGRX_PG_CONFIG_INCLUDEDIR-SERVER", "/path/to/server/headers");
+        std::env::set_var("PGRX_PG_CONFIG_CPPFLAGS", "some cpp flags");
+    }
 
     let pg_config = PgConfig::from_env().unwrap();
     assert_eq!(pg_config.major_version()?, 15, "Major version should match");
@@ -991,4 +1275,47 @@ fn from_empty_env() -> eyre::Result<()> {
     // we didn't set this one in our environment
     assert!(pg_config.sharedir().is_err());
     Ok(())
+}
+
+#[test]
+fn config_preserves_legacy_paths_and_major_overrides() {
+    let config: ConfigToml = toml::from_str(
+        r#"
+base_port = 31000
+base_testing_port = 34000
+[configs]
+pg15 = "/unused/pg15/pg_config"
+pg17 = { path = "/unused/vendor/pg_config", overrided_version = 17 }
+"#,
+    )
+    .unwrap();
+    let serialized = toml::to_string(&config).unwrap();
+    let config: ConfigToml = toml::from_str(&serialized).unwrap();
+    let pgrx = Pgrx::from_config_toml(config);
+    assert_eq!(pgrx.pg_configs.len(), 2);
+    let overridden =
+        pgrx.pg_configs.iter().find(|pg| pg.overrided_major_version().is_some()).unwrap();
+    assert_eq!(overridden.major_version().unwrap(), 17);
+    assert_eq!(overridden.label().unwrap(), "pg17");
+    assert_eq!(overridden.base_port, 31000);
+    assert_eq!(overridden.base_testing_port, 34000);
+    let legacy = pgrx.pg_configs.iter().find(|pg| pg.overrided_major_version().is_none()).unwrap();
+    assert_eq!(legacy.path().unwrap(), PathBuf::from("/unused/pg15/pg_config"));
+}
+
+#[test]
+fn explicit_config_override_only_applies_to_the_selected_path() {
+    let saved: ConfigToml = toml::from_str(
+        r#"
+[configs]
+pg17 = { path = "/vendor/pg_config", overrided_version = 17 }
+"#,
+    )
+    .unwrap();
+    for (path, expected) in [("/vendor/pg_config", Some(17)), ("/other/pg_config", None)] {
+        let mut pg = PgConfig::new(path.into(), 31000, 34000);
+        pg.apply_config_override(&saved);
+        assert_eq!(pg.overrided_major_version(), expected);
+        assert_eq!(pg.path().unwrap(), PathBuf::from(path));
+    }
 }

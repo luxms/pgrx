@@ -173,7 +173,7 @@ CREATE AGGREGATE DemoSum (
 ## Function attributes
 
 Functions inside the `impl` may use the [`#[pgrx]`](macro@crate::pgrx) attribute. It
-accepts the same parameters as [`#[pg_extern]`][macro@pgrx-macros::pg_extern].
+accepts the same parameters as [`#[pg_extern]`][macro@crate::pg_extern].
 
 ```rust
 # use pgrx::prelude::*;
@@ -275,7 +275,6 @@ CREATE AGGREGATE DemoSum (
 use crate::error;
 use crate::memcxt::PgMemoryContexts;
 use crate::pg_sys::{AggCheckCallContext, CurrentMemoryContext, FunctionCallInfo, MemoryContext};
-use crate::pgbox::PgBox;
 
 pub use pgrx_sql_entity_graph::{FinalizeModify, ParallelOption};
 
@@ -342,9 +341,6 @@ where
     /// For multiple arguments, provide a tuple.
     ///
     /// Use [`pgrx::name!()`](crate::name) to set the SQL name of the argument.
-    ///
-    /// If the final argument is to be variadic, use [`pgrx::variadic`](crate::variadic). When used
-    /// with [`pgrx::name!()`](crate::name), it must be used **inside** the [`pgrx::name!()`](crate::name) macro.
     type Args;
 
     /// The types of the direct argument(s) to an ordered-set aggregate's `finalize`.
@@ -419,13 +415,14 @@ where
     /// **Optional:** This function can be skipped, `#[pg_aggregate]` will create a stub.
     fn serial(current: Self::State, fcinfo: FunctionCallInfo) -> Vec<u8>;
 
+    /// Rebuilds a state from the bytes that [`Aggregate::serial`] returned.
+    ///
+    /// In a parallel aggregate, PostgreSQL calls this in the leader and passes the result to
+    /// [`Aggregate::combine`] as `other`. PostgreSQL allows serialization only when `State` is the
+    /// SQL `internal` type, such as [`Internal`](crate::datum::Internal).
+    ///
     /// **Optional:** This function can be skipped, `#[pg_aggregate]` will create a stub.
-    fn deserial(
-        current: Self::State,
-        _buf: Vec<u8>,
-        _internal: PgBox<Self::State>,
-        fcinfo: FunctionCallInfo,
-    ) -> PgBox<Self::State>;
+    fn deserial(buf: Vec<u8>, fcinfo: FunctionCallInfo) -> Self::State;
 
     /// **Optional:** This function can be skipped, `#[pg_aggregate]` will create a stub.
     fn moving_state(

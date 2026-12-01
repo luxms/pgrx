@@ -11,11 +11,11 @@
 use core::{iter, ptr};
 
 use crate::callconv::{BoxRet, CallCx, RetAbi};
-use crate::fcinfo::{pg_return_null, srf_is_first_call, srf_return_done, srf_return_next};
 use crate::ptr::PointerExt;
-use crate::{pg_sys, IntoDatum, IntoHeapTuple, PgMemoryContexts};
+use crate::{IntoDatum, IntoHeapTuple, PgMemoryContexts, pg_sys};
 use pgrx_sql_entity_graph::metadata::{
-    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+    ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable, setof_return_sql,
+    table_item_sql,
 };
 
 /// Support for returning a `SETOF T` from an SQL function.
@@ -83,17 +83,10 @@ unsafe impl<T> SqlTranslatable for SetOfIterator<'_, T>
 where
     T: SqlTranslatable,
 {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        T::argument_sql()
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        match T::return_sql() {
-            Ok(Returns::One(sql)) => Ok(Returns::SetOf(sql)),
-            Ok(Returns::SetOf(_)) => Err(ReturnsError::NestedSetOf),
-            Ok(Returns::Table(_)) => Err(ReturnsError::SetOfContainingTable),
-            err @ Err(_) => err,
-        }
-    }
+    const TYPE_IDENT: &'static str = T::TYPE_IDENT;
+    const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin = T::TYPE_ORIGIN;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Err(ArgumentError::SetOf);
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> = setof_return_sql(T::RETURN_SQL);
 }
 
 /// Support for a `TABLE (...)` from an SQL function.
@@ -165,21 +158,18 @@ impl<Row> Iterator for TableIterator<'_, Row> {
     }
 }
 
+#[diagnostic::do_not_recommend]
 unsafe impl<'iter, C> SqlTranslatable for TableIterator<'iter, (C,)>
 where
     C: SqlTranslatable + 'iter,
 {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Err(ArgumentError::Table)
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        let vec = vec![C::return_sql().and_then(|sql| match sql {
-            Returns::One(sql) => Ok(sql),
-            Returns::SetOf(_) => Err(ReturnsError::TableContainingSetOf),
-            Returns::Table(_) => Err(ReturnsError::NestedTable),
-        })?];
-        Ok(Returns::Table(vec))
-    }
+    const TYPE_IDENT: &'static str = crate::pgrx_resolved_type!(TableIterator<'iter, (C,)>);
+    const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin = C::TYPE_ORIGIN;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Err(ArgumentError::Table);
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> = match table_item_sql(C::RETURN_SQL) {
+        Ok(column) => Ok(ReturnsRef::Table(&[column])),
+        Err(err) => Err(err),
+    };
 }
 
 unsafe impl<T> RetAbi for SetOfIterator<'_, T>
@@ -224,10 +214,6 @@ where
         };
         IterRet(step)
     }
-
-    unsafe fn finish_call_fcinfo(fcinfo: pg_sys::FunctionCallInfo) {
-        unsafe { TableIterator::<(T,)>::finish_call_fcinfo(fcinfo) }
-    }
 }
 
 unsafe impl<Row> RetAbi for TableIterator<'_, Row>
@@ -239,8 +225,8 @@ where
 
     unsafe fn check_fcinfo_and_prepare(fcinfo: pg_sys::FunctionCallInfo) -> CallCx {
         unsafe {
-            if srf_is_first_call(fcinfo) {
-                let fn_call_cx = pg_sys::init_MultiFuncCall(fcinfo);
+            if pg_sys::SRF_IS_FIRSTCALL!(fcinfo) {
+                let fn_call_cx = pg_sys::SRF_FIRSTCALL_INIT!(fcinfo).get();
                 CallCx::WrappedFn((*fn_call_cx).multi_call_memory_ctx)
             } else {
                 CallCx::RestoreCx
@@ -256,6 +242,10 @@ where
         })
     }
 
+    #[allow(
+        unused_variables,
+        reason = "the docs.rs shell of SRF_RETURN_NEXT! ignores its arguments"
+    )]
     unsafe fn box_ret_in_fcinfo(fcinfo: pg_sys::FunctionCallInfo, ret: Self::Ret) -> pg_sys::Datum {
         let value = unsafe {
             match ret.0 {
@@ -272,8 +262,13 @@ where
 
         unsafe {
             let fcx = deref_fcx(fcinfo);
-            srf_return_next(fcinfo, fcx);
-            <Row as RetAbi>::box_ret_in_fcinfo(fcinfo, value.to_ret())
+            // SAFETY: the initialized SRF context and ReturnSetInfo belong to this call.
+            // The macro records the next row before invoking the row's return conversion.
+            pg_sys::SRF_RETURN_NEXT!(
+                fcx,
+                <Row as RetAbi>::box_ret_in_fcinfo(fcinfo, value.to_ret()),
+                fcinfo
+            );
         }
     }
 
@@ -299,13 +294,6 @@ where
             Some(value) => Step::Once(value),
         })
     }
-
-    unsafe fn finish_call_fcinfo(fcinfo: pg_sys::FunctionCallInfo) {
-        unsafe {
-            let fcx = deref_fcx(fcinfo);
-            srf_return_done(fcinfo, fcx)
-        }
-    }
 }
 
 /// How iterators are returned
@@ -318,16 +306,29 @@ enum Step<T: RetAbi> {
     Init(T, T::Item),
 }
 
+#[allow(unused_variables, reason = "the docs.rs shell of SRF_RETURN_DONE! ignores its arguments")]
 pub(crate) unsafe fn empty_srf(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
     unsafe {
         let fcx = deref_fcx(fcinfo);
-        srf_return_done(fcinfo, fcx);
-        pg_return_null(fcinfo)
+        // SAFETY: the initialized SRF context belongs to fcinfo and is no longer used.
+        pg_sys::SRF_RETURN_DONE!(fcx, fcinfo);
     }
 }
 
-/// "per_MultiFuncCall" but no FFI cost
-pub(crate) unsafe fn deref_fcx(fcinfo: pg_sys::FunctionCallInfo) -> *mut pg_sys::FuncCallContext {
+/// Return the SRF's `FuncCallContext`, as `SRF_PERCALL_SETUP` does.
+///
+/// PostgreSQL 15 through 19 define `per_MultiFuncCall` in funcapi.c as
+/// `return (FuncCallContext *) fcinfo->flinfo->fn_extra;`. It is an exported
+/// function, so `SRF_PERCALL_SETUP!` makes a guarded FFI call (a thread check and a
+/// `sigsetjmp`) every time; this runs several times per returned row.
+///
+/// # Safety
+///
+/// `fcinfo` and its `flinfo` must be live. The result is the `FuncCallContext` only
+/// after `SRF_FIRSTCALL_INIT!` has stored it in `fn_extra`.
+#[inline]
+unsafe fn deref_fcx(fcinfo: pg_sys::FunctionCallInfo) -> *mut pg_sys::FuncCallContext {
+    // SAFETY: the caller guarantees that fcinfo and its flinfo are live.
     unsafe { (*(*fcinfo).flinfo).fn_extra.cast() }
 }
 
@@ -363,33 +364,40 @@ where
     unsafe fn move_into_fcinfo_fcx(self, _fcinfo: pg_sys::FunctionCallInfo) {}
 }
 
+macro_rules! table_return_sql {
+    (@collect [$($items:ident),*] ;) => {
+        Ok(ReturnsRef::Table(&[$($items),*]))
+    };
+    (@collect [$($items:ident),*] ; $head:ident $(, $rest:ident)*) => {{
+        match table_item_sql($head::RETURN_SQL) {
+            Ok(item) => table_return_sql!(@collect [$($items,)* item] ; $($rest),*),
+            Err(err) => Err(err),
+        }
+    }};
+    ($($C:ident),+ $(,)?) => {
+        table_return_sql!(@collect [] ; $($C),+)
+    };
+}
+
 macro_rules! impl_table_iter {
     ($($C:ident),* $(,)?) => {
+        #[allow(non_snake_case)]
+        #[diagnostic::do_not_recommend]
         unsafe impl<'iter, $($C,)*> SqlTranslatable for TableIterator<'iter, ($($C,)*)>
         where
             $($C: SqlTranslatable + 'iter,)*
         {
-            fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-                Err(ArgumentError::Table)
-            }
-            fn return_sql() -> Result<Returns, ReturnsError> {
-                let vec = vec![
-                $(
-                    $C::return_sql().and_then(|sql| match sql {
-                        Returns::One(sql) => Ok(sql),
-                        Returns::SetOf(_) => Err(ReturnsError::TableContainingSetOf),
-                        Returns::Table(_) => Err(ReturnsError::NestedTable),
-                    })?,
-                )*
-                ];
-                Ok(Returns::Table(vec))
-            }
+            const TYPE_IDENT: &'static str =
+                crate::pgrx_resolved_type!(TableIterator<'iter, ($($C,)*)>);
+            const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin =
+                pgrx_sql_entity_graph::metadata::TypeOrigin::ThisExtension;
+            const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Err(ArgumentError::Table);
+            const RETURN_SQL: Result<ReturnsRef, ReturnsError> = table_return_sql!($($C),*);
         }
 
+        #[allow(non_snake_case)]
         impl<$($C: IntoDatum),*> IntoHeapTuple for ($($C,)*) {
             unsafe fn into_heap_tuple(self, tupdesc: pg_sys::TupleDesc) -> *mut pg_sys::HeapTupleData {
-                // shadowing the type names with these identifiers
-                #[allow(nonstandard_style)]
                 let ($($C,)*) = self;
                 let datums = [$($C.into_datum(),)*];
                 let mut nulls = datums.map(|option| option.is_none());
@@ -404,6 +412,7 @@ macro_rules! impl_table_iter {
             }
         }
 
+        #[allow(non_snake_case)]
         unsafe impl<$($C),*> RetAbi for ($($C,)*)
         where
              $($C: BoxRet,)*
@@ -420,7 +429,11 @@ macro_rules! impl_table_iter {
                 unsafe {
                     let fcx = deref_fcx(fcinfo);
                     let heap_tuple = ret.into_heap_tuple((*fcx).tuple_desc);
-                    pg_sys::HeapTupleHeaderGetDatum((*heap_tuple).t_data)
+                    // C return conversion rebuilds the tuple pointer with the provenance
+                    // that HeapTupleGetDatum! exposed, as `Datum::from(.get() as usize)` does.
+                    pg_sys::__pgrx_c_macros::expression_result::return_value::<pg_sys::Datum, _>(
+                        pg_sys::HeapTupleGetDatum!(heap_tuple).into_value(),
+                    )
                 }
             }
 
@@ -516,3 +529,80 @@ impl_table_iter!(
     T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16, T17, T18, T19, T20,
     T21, T22, T23, T24, T25, T26, T27, T28, T29, T30, T31
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{SetOfIterator, TableIterator};
+    use pgrx_sql_entity_graph::metadata::{
+        ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable,
+    };
+
+    struct FirstColumn;
+    struct SecondColumn;
+
+    struct ErrorFirstColumn;
+    struct ErrorSecondColumn;
+
+    unsafe impl SqlTranslatable for FirstColumn {
+        const TYPE_IDENT: &'static str = "tests::FirstColumn";
+        const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin =
+            pgrx_sql_entity_graph::metadata::TypeOrigin::External;
+        const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> =
+            Ok(SqlMappingRef::literal("INT"));
+        const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
+            Ok(ReturnsRef::One(SqlMappingRef::literal("INT")));
+    }
+
+    unsafe impl SqlTranslatable for SecondColumn {
+        const TYPE_IDENT: &'static str = "tests::SecondColumn";
+        const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin =
+            pgrx_sql_entity_graph::metadata::TypeOrigin::External;
+        const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> =
+            Ok(SqlMappingRef::literal("TEXT"));
+        const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
+            Ok(ReturnsRef::One(SqlMappingRef::literal("TEXT")));
+    }
+
+    unsafe impl SqlTranslatable for ErrorFirstColumn {
+        const TYPE_IDENT: &'static str = "tests::ErrorFirstColumn";
+        const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin =
+            pgrx_sql_entity_graph::metadata::TypeOrigin::External;
+        const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> =
+            Ok(SqlMappingRef::literal("INT"));
+        const RETURN_SQL: Result<ReturnsRef, ReturnsError> = Err(ReturnsError::NestedTable);
+    }
+
+    unsafe impl SqlTranslatable for ErrorSecondColumn {
+        const TYPE_IDENT: &'static str = "tests::ErrorSecondColumn";
+        const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin =
+            pgrx_sql_entity_graph::metadata::TypeOrigin::External;
+        const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> =
+            Ok(SqlMappingRef::literal("TEXT"));
+        const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
+            Err(ReturnsError::TableContainingSetOf);
+    }
+
+    #[test]
+    fn setof_iterator_is_not_argument_sql() {
+        assert_eq!(
+            <SetOfIterator<'static, i32> as SqlTranslatable>::ARGUMENT_SQL,
+            Err(ArgumentError::SetOf)
+        );
+    }
+
+    #[test]
+    fn table_iterator_maps_multi_column_returns() {
+        type Table = TableIterator<'static, (FirstColumn, SecondColumn)>;
+        const EXPECTED: [SqlMappingRef; 2] =
+            [SqlMappingRef::literal("INT"), SqlMappingRef::literal("TEXT")];
+
+        assert_eq!(<Table as SqlTranslatable>::RETURN_SQL, Ok(ReturnsRef::Table(&EXPECTED)));
+    }
+
+    #[test]
+    fn table_iterator_returns_first_error() {
+        type Table = TableIterator<'static, (ErrorFirstColumn, ErrorSecondColumn)>;
+
+        assert_eq!(<Table as SqlTranslatable>::RETURN_SQL, Err(ReturnsError::NestedTable));
+    }
+}

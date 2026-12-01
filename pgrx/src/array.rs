@@ -8,15 +8,28 @@
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
 #![allow(clippy::precedence)]
-use crate::datum::Array;
+#![allow(unused)]
+#![deny(unsafe_op_in_unsafe_fn)]
+use crate::datum::{Array, BorrowDatum, Datum};
+use crate::layout::{Align, Layout};
+use crate::memcx::MemCx;
+use crate::nullable::{NullBitmap, Nullable};
+use crate::palloc::PBox;
+use crate::pgrx_sql_entity_graph::metadata::{
+    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+};
 use crate::toast::{Toast, Toasty};
-use crate::{layout, pg_sys, varlena};
-use bitvec::ptr::{self as bitptr, BitPtr, BitPtrError, Mut};
-use bitvec::slice::BitSlice;
+use crate::{layout, pg_sys};
+use core::iter::{ExactSizeIterator, FusedIterator};
+use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
-use core::slice;
+use core::{ffi, mem, slice};
 
-mod port;
+mod element;
+mod flat_array;
+
+pub use element::Element;
+pub use flat_array::{ArrayAllocError, FlatArray};
 
 /**
 An aligned, dereferenceable `NonNull<ArrayType>` with low-level accessors.
@@ -148,22 +161,13 @@ impl RawArray {
     /// Will be in 0..=[pg_sys::MAXDIM].
     #[inline]
     fn ndim(&self) -> libc::c_int {
+        // PostgreSQL stores ndim as a C int even though valid arrays are bounded
+        // by MAXDIM. Keep that representation until converting the dimension count.
         // SAFETY: Validity asserted on construction.
-        unsafe {
-            (*self.ptr.as_ptr()).ndim
-            /*
-            FIXME: While this is a c_int, the max ndim is normally 6
-            While the value can be set higher, it is... unlikely
-            that it is going to actually challenge even 16-bit pointer widths.
-            It would be preferable to return a usize instead,
-            however, PGRX has trouble with that, unfortunately.
-            */
-            as _
-        }
+        unsafe { pg_sys::ARR_NDIM!(self.ptr.as_ptr()).get() }
     }
 
-    /**
-    A slice of the dimensions.
+    /** A slice describing the array's dimensions.
 
     Oxidized form of [ARR_DIMS(ArrayType*)][ARR_DIMS].
     The length will be within 0..=[pg_sys::MAXDIM].
@@ -181,11 +185,12 @@ impl RawArray {
         */
         unsafe {
             let ndim = self.ndim() as usize;
-            slice::from_raw_parts(port::ARR_DIMS(self.ptr.as_ptr()), ndim)
+            slice::from_raw_parts(pg_sys::ARR_DIMS!(self.ptr.as_ptr()).get(), ndim)
         }
     }
 
     /// The flattened length of the array over every single element.
+    ///
     /// Includes all items, even the ones that might be null.
     ///
     /// # Panics
@@ -200,12 +205,10 @@ impl RawArray {
         if dims.is_empty() {
             0
         } else {
-            // bindgen whiffs MaxArraySize AND MaxAllocSize!
-            const MAX_ARRAY_SIZE: u32 = 0x3fffffff / 8;
             dims.iter()
                 .map(|i| *i as u32) // treat negatives as huge
                 .try_fold(1u32, |prod, d| prod.checked_mul(d))
-                .filter(|prod| prod <= &MAX_ARRAY_SIZE)
+                .filter(|prod| (*prod as usize) <= pg_sys::MaxArraySize as usize)
                 .expect("product of array dimensions must be < 2.pow(27)") as usize
         }
     }
@@ -214,20 +217,10 @@ impl RawArray {
     #[inline]
     pub fn oid(&self) -> pg_sys::Oid {
         // SAFETY: Validity asserted on construction.
-        unsafe { (*self.ptr.as_ptr()).elemtype }
+        unsafe { pg_sys::Oid::from(pg_sys::ARR_ELEMTYPE!(self.ptr.as_ptr()).get()) }
     }
 
-    /// Gets the offset to the ArrayType's data.
-    /// Should not be "taken literally".
-    #[inline]
-    fn data_offset(&self) -> i32 {
-        // SAFETY: Validity asserted on construction.
-        unsafe { (*self.ptr.as_ptr()).dataoffset }
-        // This field is an "int32" in Postgres
-    }
-
-    /**
-    Equivalent to [ARR_HASNULL(ArrayType*)][ARR_HASNULL].
+    /** Equivalent to [ARR_HASNULL(ArrayType*)][ARR_HASNULL].
 
     Note this means that it only asserts that there MIGHT be a null
 
@@ -235,34 +228,51 @@ impl RawArray {
     */
     #[allow(unused)]
     fn nullable(&self) -> bool {
-        self.data_offset() != 0
+        // SAFETY: The constructor requires an initialized ArrayType header.
+        unsafe { pg_sys::ARR_HASNULL!(self.ptr.as_ptr()) }
     }
 
-    /// May return null.
+    /// The null bitmap's bytes, or `None` when the array has no bitmap. This only computes a
+    /// pointer, so it needs no exclusive borrow; [RawArray::nulls] adds that for callers that
+    /// write through the result.
     #[inline]
-    fn nulls_mut_ptr(&mut self) -> *mut u8 {
-        // SAFETY: This isn't public for a reason: it's a maybe-null *mut BitSlice, which is easy to misuse.
-        // Obtaining it, however, is perfectly safe.
-        unsafe { port::ARR_NULLBITMAP(self.ptr.as_ptr()) }
+    fn null_bitmap_bytes(&self) -> Option<NonNull<[u8]>> {
+        // SAFETY: Construction requires a live initialized ArrayType header and valid
+        // dimensions. The macro reads the header and computes a raw pointer with
+        // wrapping offsets or returns NULL; callers establish readable bitmap bounds.
+        let nulls = unsafe { pg_sys::ARR_NULLBITMAP!(self.ptr.as_ptr()).get() };
+        // len() bounds the element count by MaxArraySize, so C int conversion and
+        // BITMAPLEN's addition fit. The C operation also handles the empty bitmap.
+        // SAFETY: BITMAPLEN reads no memory. Where it is a guarded native call, the guard
+        // panics off the backend thread.
+        #[allow(unused_unsafe, reason = "BITMAPLEN is pure where it is a macro or translated")]
+        let len = unsafe { pg_sys::BITMAPLEN!(self.len() as libc::c_int).get() } as usize;
+
+        NonNull::new(ptr::slice_from_raw_parts_mut(nulls, len))
     }
 
-    #[inline]
-    fn nulls_bitptr(&mut self) -> Option<BitPtr<Mut, u8>> {
-        match BitPtr::try_from(self.nulls_mut_ptr()) {
-            Ok(ptr) => Some(ptr),
-            Err(BitPtrError::Null(_)) => None,
-            Err(BitPtrError::Misaligned(_)) => unreachable!("impossible to misalign *mut u8"),
-        }
+    /// The null bitmap, borrowing the array's memory for `'a`, or `None` when the array has
+    /// no bitmap and so no nulls.
+    ///
+    /// # Safety
+    ///
+    /// The array's memory must stay alive, and its bitmap unmodified, for `'a`.
+    pub(crate) unsafe fn null_bitmap<'a>(&self) -> Option<NullBitmap<'a>> {
+        let bytes = self.null_bitmap_bytes()?;
+        // SAFETY: Construction makes the bitmap readable for its BITMAPLEN bytes, and the
+        // caller keeps those bytes alive and unmodified for 'a.
+        let bytes = unsafe { bytes.as_ref() };
+        Some(NullBitmap::new(bytes, self.len()).expect("BITMAPLEN covers every element"))
     }
 
-    /**
-    Oxidized form of [ARR_NULLBITMAP(ArrayType*)][ARR_NULLBITMAP]
+    /** Oxidized form of [ARR_NULLBITMAP(ArrayType*)][ARR_NULLBITMAP]
 
     If this returns None, the array cannot have nulls.
-    If this returns Some, it points to the bitslice that marks nulls in this array.
+    If this returns Some, it points to the bitmap that marks nulls in this array.
 
     Note that unlike the `is_null: bool` that appears elsewhere, here a 0 bit is null,
-    or possibly out of bounds for the final byte of the bitslice.
+    or possibly out of bounds for the final byte of the bitmap. [NullBitmap::new] with
+    [RawArray::len] reads only the bits that belong to elements.
 
     Note that if this is None, that does not mean it's always okay to read!
     If len is 0, then this slice will be valid for 0 bytes.
@@ -270,41 +280,21 @@ impl RawArray {
     [ARR_NULLBITMAP]: <https://git.postgresql.org/gitweb/?p=postgresql.git;a=blob;f=src/include/utils/array.h;h=4ae6c3be2f8b57afa38c19af2779f67c782e4efc;hb=278273ccbad27a8834dfdf11895da9cd91de4114#l293>
     */
     pub fn nulls(&mut self) -> Option<NonNull<[u8]>> {
-        let len = self.len() + 7 >> 3; // Obtains 0 if len was 0.
-
-        NonNull::new(ptr::slice_from_raw_parts_mut(self.nulls_mut_ptr(), len))
+        self.null_bitmap_bytes()
     }
 
-    /**
-    The [bitvec] equivalent of [RawArray::nulls].
-    If this returns `None`, the array cannot have nulls.
-    If this returns `Some`, it points to the bitslice that marks nulls in this array.
-
-    Note that unlike the `is_null: bool` that appears elsewhere, here a 0 bit is null.
-    Unlike [RawArray::nulls], this slice is bit-exact in length, so there are no caveats for safely-used BitSlices.
-
-    [bitvec]: https://docs.rs/bitvec/latest
-    [BitPtrError::Null]: <https://docs.rs/bitvec/latest/bitvec/ptr/enum.BitPtrError.html>
-    [ARR_NULLBITMAP]: <https://git.postgresql.org/gitweb/?p=postgresql.git;a=blob;f=src/include/utils/array.h;h=4ae6c3be2f8b57afa38c19af2779f67c782e4efc;hb=278273ccbad27a8834dfdf11895da9cd91de4114#l293>
-    */
-    pub fn nulls_bitslice(&mut self) -> Option<NonNull<BitSlice<u8>>> {
-        NonNull::new(bitptr::bitslice_from_raw_parts_mut(self.nulls_bitptr()?, self.len()))
-    }
-
-    /**
-    Checks the array for any NULL values by assuming it is a proper varlena array,
+    /** Checks the array for any NULL values
 
     # Safety
-
     * This requires every index is valid to read or correctly marked as null.
+
     */
     pub unsafe fn any_nulls(&self) -> bool {
         // SAFETY: Caller asserted safety conditions.
         unsafe { pg_sys::array_contains_nulls(self.ptr.as_ptr()) }
     }
 
-    /**
-    Oxidized form of [ARR_DATA_PTR(ArrayType*)][ARR_DATA_PTR]
+    /** Oxidized form of [ARR_DATA_PTR(ArrayType*)][ARR_DATA_PTR]
 
     # Safety
 
@@ -357,7 +347,7 @@ impl RawArray {
         */
         unsafe {
             NonNull::new_unchecked(ptr::slice_from_raw_parts_mut(
-                port::ARR_DATA_PTR(self.ptr.as_ptr()).cast(),
+                pg_sys::ARR_DATA_PTR!(self.ptr.as_ptr()).get().cast::<u8>().cast(),
                 self.len(),
             ))
         }
@@ -365,13 +355,18 @@ impl RawArray {
 
     #[inline]
     pub(crate) fn data_ptr(&self) -> *const u8 {
-        unsafe { port::ARR_DATA_PTR(self.ptr.as_ptr()) }
+        // SAFETY: Construction requires an initialized array header and valid dimensions.
+        // The macro computes a raw pointer with wrapping offsets; callers separately
+        // establish payload validity and bounds before dereferencing it.
+        unsafe { pg_sys::ARR_DATA_PTR!(self.ptr.as_ptr()).get().cast::<u8>() }
     }
 
     /// "one past the end" pointer for the entire array's bytes
     pub(crate) fn end_ptr(&self) -> *const u8 {
         let ptr = self.ptr.as_ptr().cast::<u8>();
-        ptr.wrapping_add(unsafe { varlena::varsize_any(ptr.cast()) })
+        // SAFETY: The constructor requires a valid detoasted array header.
+        let size = unsafe { pg_sys::VARSIZE_ANY!(ptr).get() as usize };
+        ptr.wrapping_add(size)
     }
 }
 
@@ -379,4 +374,42 @@ impl Toasty for RawArray {
     unsafe fn drop_toast(&mut self) {
         unsafe { pg_sys::pfree(self.ptr.as_ptr().cast()) }
     }
+}
+
+/// Marker for "simple scalars" in arrays
+///
+/// A Scalar must have:
+/// - A fixed size
+/// - No padding bits
+/// - All bitpatterns are valid
+/// - Postgres runtime handling which respects these properties
+/// - ...which also means it must have a statically-known OID
+///
+/// This allows for it to be copied from a Rust slice to a Postgres array,
+/// and obtain a Rust slice from a Postgres array if it contains no nulls.
+pub unsafe trait Scalar: Sized + Copy + Element {
+    const OID: pg_sys::Oid;
+}
+
+unsafe impl Scalar for f32 {
+    const OID: pg_sys::Oid = pg_sys::FLOAT4OID;
+}
+#[cfg(target_pointer_width = "64")]
+unsafe impl Scalar for f64 {
+    const OID: pg_sys::Oid = pg_sys::FLOAT8OID;
+}
+unsafe impl Scalar for i8 {
+    const OID: pg_sys::Oid = pg_sys::CHAROID;
+}
+unsafe impl Scalar for i16 {
+    const OID: pg_sys::Oid = pg_sys::INT2OID;
+}
+unsafe impl Scalar for i32 {
+    const OID: pg_sys::Oid = pg_sys::INT4OID;
+}
+unsafe impl Scalar for i64 {
+    const OID: pg_sys::Oid = pg_sys::INT8OID;
+}
+unsafe impl Scalar for crate::datum::Uuid {
+    const OID: pg_sys::Oid = pg_sys::UUIDOID;
 }

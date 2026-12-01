@@ -8,7 +8,8 @@
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
 //! Provides a safe interface into Postgres' Configuration System (GUC)
-use crate::pg_sys;
+use crate::pg_sys::{self, AsPgCStr};
+use crate::pgbox::{AllocatedByRust, PgBox};
 use core::ffi::CStr;
 pub use pgrx_macros::PostgresGucEnum;
 use std::cell::Cell;
@@ -96,10 +97,61 @@ bitflags! {
         const UNIT_MIN = pg_sys::GUC_UNIT_MIN as i32;
         /// Include in `EXPLAIN` output
         const EXPLAIN = pg_sys::GUC_EXPLAIN as i32;
-        #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17", feature = "pg18"))]
         /// `RUNTIME_COMPUTED` is intended for runtime-computed GUCs that are only available via
         /// `postgres -C` if the server is not running
         const RUNTIME_COMPUTED = pg_sys::GUC_RUNTIME_COMPUTED as i32;
+    }
+}
+
+#[derive(Default)]
+pub struct GucCheckError {
+    errcode: Option<i32>,
+    message: Option<PgBox<core::ffi::c_char, AllocatedByRust>>,
+    detail: Option<PgBox<core::ffi::c_char, AllocatedByRust>>,
+    hint: Option<PgBox<core::ffi::c_char, AllocatedByRust>>,
+}
+
+impl GucCheckError {
+    pub fn new<S: AsPgCStr>(message: S) -> Self {
+        Self {
+            message: Some(unsafe { PgBox::<_, AllocatedByRust>::from_rust(message.as_pg_cstr()) }),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_detail<S: AsPgCStr>(mut self, detail: S) -> Self {
+        self.detail = Some(unsafe { PgBox::<_, AllocatedByRust>::from_rust(detail.as_pg_cstr()) });
+        self
+    }
+
+    pub fn with_hint<S: AsPgCStr>(mut self, hint: S) -> Self {
+        self.hint = Some(unsafe { PgBox::<_, AllocatedByRust>::from_rust(hint.as_pg_cstr()) });
+        self
+    }
+
+    pub fn with_errcode(mut self, errcode: i32) -> Self {
+        self.errcode = Some(errcode);
+        self
+    }
+
+    /// Set the PostgreSQL GUC check error state from this error.
+    ///
+    /// # Safety
+    ///
+    /// This should only be called from within a GUC `check_hook`.
+    pub unsafe fn apply(self) {
+        if let Some(errcode) = self.errcode {
+            unsafe { pg_sys::GUC_check_errcode(errcode) }
+        }
+        if let Some(message) = self.message {
+            unsafe { pg_sys::GUC_check_errmsg_string = message.into_pg() }
+        }
+        if let Some(detail) = self.detail {
+            unsafe { pg_sys::GUC_check_errdetail_string = detail.into_pg() }
+        }
+        if let Some(hint) = self.hint {
+            unsafe { pg_sys::GUC_check_errhint_string = hint.into_pg() }
+        }
     }
 }
 
@@ -122,7 +174,9 @@ pub unsafe trait GucEnum: Copy + Send + Sync {
 /// [`GucValue::Raw`] must be `Send` and `Sync`, or it's a pointer type.
 pub unsafe trait GucValue {
     type Raw: Copy;
+    type RawConst: Copy;
     unsafe fn from_raw(raw: Self::Raw) -> Self;
+    unsafe fn from_raw_const(raw: Self::RawConst) -> Self;
     type BootVal: Copy + Send + Sync;
 }
 
@@ -135,6 +189,13 @@ pub struct GucSetting<T: GucValue> {
 unsafe impl<T: GucValue> Sync for GucSetting<T> {}
 
 impl<T: GucValue> GucSetting<T> {
+    /// Returns the setting's current value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from any thread other than the one pgrx treats as the
+    /// active Postgres thread, even though `GucSetting` is `Sync`. Read the
+    /// value on that thread and pass it to any thread you spawn.
     pub fn get(&self) -> T {
         pg_sys::submodules::thread_check::check_active_thread();
         unsafe { GucValue::from_raw(self.value.get()) }
@@ -147,7 +208,11 @@ impl<T: GucValue> GucSetting<T> {
 
 unsafe impl GucValue for bool {
     type Raw = bool;
+    type RawConst = bool;
     unsafe fn from_raw(raw: Self::Raw) -> Self {
+        raw
+    }
+    unsafe fn from_raw_const(raw: Self::RawConst) -> Self {
         raw
     }
     type BootVal = ();
@@ -160,7 +225,11 @@ impl GucSetting<bool> {
 
 unsafe impl GucValue for i32 {
     type Raw = i32;
+    type RawConst = i32;
     unsafe fn from_raw(raw: Self::Raw) -> Self {
+        raw
+    }
+    unsafe fn from_raw_const(raw: Self::RawConst) -> Self {
         raw
     }
     type BootVal = ();
@@ -173,7 +242,11 @@ impl GucSetting<i32> {
 
 unsafe impl GucValue for f64 {
     type Raw = f64;
+    type RawConst = f64;
     unsafe fn from_raw(raw: Self::Raw) -> Self {
+        raw
+    }
+    unsafe fn from_raw_const(raw: Self::RawConst) -> Self {
         raw
     }
     type BootVal = ();
@@ -186,12 +259,12 @@ impl GucSetting<f64> {
 
 unsafe impl GucValue for Option<CString> {
     type Raw = *mut std::ffi::c_char;
+    type RawConst = *const std::ffi::c_char;
     unsafe fn from_raw(raw: Self::Raw) -> Self {
-        if raw.is_null() {
-            None
-        } else {
-            Some(CStr::from_ptr(raw).to_owned())
-        }
+        if raw.is_null() { None } else { Some(CStr::from_ptr(raw).to_owned()) }
+    }
+    unsafe fn from_raw_const(raw: Self::RawConst) -> Self {
+        if raw.is_null() { None } else { Some(CStr::from_ptr(raw).to_owned()) }
     }
     type BootVal = ();
 }
@@ -210,7 +283,11 @@ impl GucSetting<Option<CString>> {
 
 unsafe impl<T: GucEnum> GucValue for T {
     type Raw = i32;
+    type RawConst = i32;
     unsafe fn from_raw(raw: Self::Raw) -> Self {
+        T::from_ordinal(raw)
+    }
+    unsafe fn from_raw_const(raw: Self::RawConst) -> Self {
         T::from_ordinal(raw)
     }
     type BootVal = T;
@@ -477,7 +554,7 @@ impl GucRegistry {
     /// Any hook function that might panic must be marked with `#[pg_guard]` to ensure proper
     /// conversion of Rust panics into PostgreSQL errors.
     ///
-    pub fn define_float_guc_with_hooks(
+    pub unsafe fn define_float_guc_with_hooks(
         name: &'static CStr,
         short_description: &'static CStr,
         long_description: &'static CStr,

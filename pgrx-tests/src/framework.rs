@@ -10,13 +10,10 @@
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
-use eyre::{eyre, WrapErr};
+use eyre::{WrapErr, eyre};
 use owo_colors::OwoColorize;
 use pgrx::prelude::*;
-use pgrx_pg_config::{
-    cargo::PgrxManifestExt, createdb, get_c_locale_flags, get_target_dir, PgConfig, Pgrx,
-};
-use postgres::error::DbError;
+use pgrx_pg_config::{PgConfig, Pgrx, createdb, get_c_locale_flags, get_target_dir};
 use std::collections::HashMap;
 use std::env::VarError;
 use std::ffi::OsStr;
@@ -27,6 +24,7 @@ use std::time::Duration;
 use sysinfo::{Pid, System};
 
 mod shutdown;
+mod wire;
 pub use shutdown::add_shutdown_hook;
 
 type LogLines = Arc<Mutex<HashMap<String, Vec<String>>>>;
@@ -39,67 +37,68 @@ struct SetupState {
 
 static TEST_MUTEX: OnceLock<Mutex<SetupState>> = OnceLock::new();
 
-// The goal of this closure is to allow "wrapping" of anything that might issue
-// an SQL simple_query or query using either a postgres::Client or
-// postgres::Transaction and capture the output. The use of this wrapper is
-// completely optional, but it might help narrow down some errors later on.
-fn query_wrapper<F, T>(
-    query: Option<String>,
-    query_params: Option<&[&(dyn postgres::types::ToSql + Sync)]>,
-    mut f: F,
-) -> eyre::Result<T>
-where
-    T: IntoIterator,
-    F: FnMut(
-        Option<String>,
-        Option<&[&(dyn postgres::types::ToSql + Sync)]>,
-    ) -> Result<T, postgres::Error>,
-{
-    let result = f(query.clone(), query_params);
+/// The dynamically chosen port for this test binary's Postgres instance.
+/// Set once during test framework initialization, read by every connection.
+static TEST_PORT: OnceLock<u16> = OnceLock::new();
 
-    match result {
-        Ok(result) => Ok(result),
-        Err(e) => {
-            if let Some(dberror) = e.as_db_error() {
-                let query = query.unwrap();
-                let query_message = dberror.message();
+/// The environment variable that gives the server's processes the port in [`TEST_PORT`], which
+/// only the test process knows, so `client()` can connect from a `#[pg_test]` function.
+const TEST_PORT_ENV: &str = "CARGO_PGRX_TEST_PORT";
 
-                let code = dberror.code().code();
-                let severity = dberror.severity();
+/// A reserved TCP port held open by a bound listener. Dropping the
+/// reservation releases the port so Postgres (or anything else) can
+/// bind it.
+struct PortReservation {
+    _listener: std::net::TcpListener,
+    port: u16,
+}
 
-                let mut message = format!("{severity} SQLSTATE[{code}]").bold().red().to_string();
+impl PortReservation {
+    /// Bind an ephemeral port and hold it open until this value is dropped.
+    fn new() -> eyre::Result<Self> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .wrap_err("failed to bind to an ephemeral port for test Postgres")?;
+        let port = listener.local_addr()?.port();
+        Ok(Self { _listener: listener, port })
+    }
 
-                message.push_str(format!(": {}", query_message.bold().white()).as_str());
-                message.push_str(format!("\nquery: {}", query.bold().white()).as_str());
-                message.push_str(
-                    format!(
-                        "\nparams: {}",
-                        match query_params {
-                            Some(params) => format!("{params:?}"),
-                            None => "None".to_string(),
-                        }
-                    )
-                    .as_str(),
-                );
+    fn port(&self) -> u16 {
+        self.port
+    }
+}
 
-                if let Ok(var) = std::env::var("RUST_BACKTRACE") {
-                    if var.eq("1") {
-                        let detail = dberror.detail().unwrap_or("None");
-                        let hint = dberror.hint().unwrap_or("None");
-                        let schema = dberror.hint().unwrap_or("None");
-                        let table = dberror.table().unwrap_or("None");
-                        let more_info = format!(
-                            "\ndetail: {detail}\nhint: {hint}\nschema: {schema}\ntable: {table}"
-                        );
-                        message.push_str(more_info.as_str());
-                    }
-                }
+/// Run `query` with the framework's client, and describe a server error along with the query.
+fn query_wrapper(client: &mut wire::Client, query: &str) -> eyre::Result<Vec<wire::Row>> {
+    match client.simple_query(query) {
+        Ok(rows) => Ok(rows),
+        Err(wire::Error::Db(dberror)) => {
+            let query_message = &dberror.message;
 
-                Err(eyre!(message))
-            } else {
-                Err(e).wrap_err("non-DbError")
+            let code = &dberror.code;
+            let severity = &dberror.severity;
+
+            let mut message = format!("{severity} SQLSTATE[{code}]").bold().red().to_string();
+
+            message.push_str(format!(": {}", query_message.bold().white()).as_str());
+            message.push_str(format!("\nquery: {}", query.bold().white()).as_str());
+            // The simple query protocol has no parameters.
+            message.push_str("\nparams: None");
+
+            if let Ok(var) = std::env::var("RUST_BACKTRACE")
+                && var.eq("1")
+            {
+                let detail = dberror.detail.as_deref().unwrap_or("None");
+                let hint = dberror.hint.as_deref().unwrap_or("None");
+                let schema = dberror.schema.as_deref().unwrap_or("None");
+                let table = dberror.table.as_deref().unwrap_or("None");
+                let more_info =
+                    format!("\ndetail: {detail}\nhint: {hint}\nschema: {schema}\ntable: {table}");
+                message.push_str(more_info.as_str());
             }
+
+            Err(eyre!(message))
         }
+        Err(e) => Err(e).wrap_err("non-DbError"),
     }
 }
 
@@ -116,47 +115,37 @@ pub fn run_test(
     }
     let (loglines, system_session_id) = get_test_framework(postgresql_conf)?;
 
-    let (mut client, session_id) = client()?;
+    let mut client = connect()?;
+    let session_id = get_session_id(&mut client)?;
 
-    let result = client.transaction().map(|mut tx| {
+    let result = client.simple_query("BEGIN").and_then(|_| {
         let schema = "tests"; // get_extension_schema();
-        let result = tx.simple_query(&format!("SELECT \"{schema}\".\"{sql_funcname}\"();"));
+        let result = client.simple_query(&format!("SELECT \"{schema}\".\"{sql_funcname}\"();"));
 
-        if result.is_ok() {
-            // and abort the transaction when complete
-            tx.rollback()?;
-        }
-
-        result
+        // Abort the transaction whether or not the test failed. A failed test has already
+        // aborted it, and its error is the one to report.
+        let rollback = client.simple_query("ROLLBACK");
+        result.and(rollback)
     });
 
-    // flatten the above result
-    let result = match result {
-        Err(e) => Err(e),
-        Ok(Err(e)) => Err(e),
-        Ok(_) => Ok(()),
-    };
-
     if let Err(e) = result {
-        let error_as_string = format!("{e}");
-        let cause = e.into_source();
-
-        let (pg_location, rust_location, message) =
-            if let Some(Some(dberror)) = cause.map(|e| e.downcast_ref::<DbError>().cloned()) {
-                let received_error_message = dberror.message();
-
-                if Some(received_error_message) == expected_error {
+        let (pg_location, rust_location, message) = match e {
+            wire::Error::Db(dberror) => {
+                if Some(dberror.message.as_str()) == expected_error {
                     // the error received is the one we expected, so just return if they match
                     return Ok(());
                 }
 
-                let pg_location = dberror.file().unwrap_or("<unknown>").to_string();
-                let rust_location = dberror.where_().unwrap_or("<unknown>").to_string();
+                let mut pg_location = dberror.file.unwrap_or_else(|| "<unknown>".to_string());
+                let rust_location = dberror.where_.unwrap_or_else(|| "<unknown>".to_string());
+                if let Some(lineno) = dberror.line {
+                    pg_location += &format!(":{lineno}");
+                }
 
-                (pg_location, rust_location, received_error_message.to_string())
-            } else {
-                ("<unknown>".to_string(), "<unknown>".to_string(), error_as_string.to_string())
-            };
+                (pg_location, rust_location, dberror.message)
+            }
+            e => ("<unknown>".to_string(), "<unknown>".to_string(), e.to_string()),
+        };
 
         // wait a second for Postgres to get log messages written to stderr
         std::thread::sleep(std::time::Duration::from_millis(1000));
@@ -165,15 +154,15 @@ pub fn run_test(
         let session_loglines = format_loglines(&session_id, &loglines);
         panic!(
             "\n\nPostgres Messages:\n{system_loglines}\n\nTest Function Messages:\n{session_loglines}\n\nClient Error:\n{message}\npostgres location: {pg_location}\nrust location: {rust_location}\n\n",
-                system_loglines = system_loglines.dimmed().white(),
-                session_loglines = session_loglines.cyan(),
-                message = message.bold().red(),
-                pg_location = pg_location.dimmed().white(),
-                rust_location = rust_location.yellow()
+            system_loglines = system_loglines.dimmed().white(),
+            session_loglines = session_loglines.cyan(),
+            message = message.bold().red(),
+            pg_location = pg_location.dimmed().white(),
+            rust_location = rust_location.yellow()
         );
     } else if let Some(message) = expected_error {
         // we expected an ERROR, but didn't get one
-        return Err(eyre!("Expected error: {message}"));
+        Err(eyre!("Expected error: {message}"))
     } else {
         Ok(())
     }
@@ -222,10 +211,17 @@ fn initialize_test_framework(
     postgresql_conf: Vec<&'static str>,
 ) -> eyre::Result<()> {
     shutdown::register_shutdown_hook();
+
+    // reserve a free port for this test binary's postgres instance.
+    // the reservation holds the port open through install + initdb so
+    // nothing else can claim it before postgres starts.
+    let port_reservation = PortReservation::new()?;
+    TEST_PORT.set(port_reservation.port()).expect("TEST_PORT already initialized");
+
     install_extension()?;
     initdb(postgresql_conf)?;
 
-    let system_session_id = start_pg(state.loglines.clone())?;
+    let system_session_id = start_pg(state.loglines.clone(), port_reservation)?;
     let pg_config = get_pg_config()?;
     dropdb()?;
     createdb(&pg_config, get_pg_dbname(), true, false, get_runas())?;
@@ -240,7 +236,7 @@ fn get_pg_config() -> eyre::Result<PgConfig> {
 
     let pg_version = pg_sys::get_pg_major_version_num();
 
-    let pg_config = pgrx
+    let mut pg_config = pgrx
         .get(&format!("pg{pg_version}"))
         .wrap_err_with(|| {
             format!("Error getting pg_config: {pg_version} is not a valid postgres version")
@@ -248,52 +244,83 @@ fn get_pg_config() -> eyre::Result<PgConfig> {
         .unwrap()
         .clone();
 
+    // if a dynamic test port was chosen, override the default
+    if let Some(&port) = TEST_PORT.get() {
+        pg_config = pg_config.with_test_port(port);
+    }
+
     Ok(pg_config)
 }
 
-pub fn client() -> eyre::Result<(postgres::Client, String)> {
+/// Selects the connection's session ID, which the `%c` escape in `log_line_prefix` prints at
+/// the start of each of its lines in the server log.
+const SESSION_ID_QUERY: &str = "SELECT to_hex(trunc(EXTRACT(EPOCH FROM backend_start))::integer) || '.' || to_hex(pid) AS sid FROM pg_stat_activity WHERE pid = pg_backend_pid();";
+
+/// Connect the framework's client to the test database.
+fn connect() -> eyre::Result<wire::Client> {
     let pg_config = get_pg_config()?;
-    let mut client = postgres::Config::new()
-        .host(pg_config.host())
-        .port(pg_config.test_port().expect("unable to determine test port"))
+    wire::Client::connect(pg_config.host(), pg_config.test_port()?, &get_pg_user(), get_pg_dbname())
+        .wrap_err("Error connecting to Postgres")
+}
+
+fn get_session_id(client: &mut wire::Client) -> eyre::Result<String> {
+    let rows = query_wrapper(client, SESSION_ID_QUERY)
+        .wrap_err("There was an issue attempting to get the session ID from Postgres")?;
+    match rows.first().and_then(|row| row.get("sid")) {
+        Some(session_id) => Ok(session_id.to_string()),
+        None => Err(eyre!("Failed to obtain a client Session ID from Postgres")),
+    }
+}
+
+/// Connect a [`postgres::Client`] to the test database, and return it with its session ID.
+///
+/// The session ID is the `%c` value that starts each of the connection's lines in the
+/// server log. Call this from a `#[pg_test]` function to open another session, or from the
+/// test process after [`run_test`] has started the server. A `#[pg_test]` function is compiled
+/// into the extension's library, so calling this there needs `pgrx-tests` under the extension's
+/// `[dependencies]`, not only its `[dev-dependencies]`.
+///
+/// Requires the `client` feature.
+#[cfg(feature = "client")]
+pub fn client() -> eyre::Result<(postgres::Client, String)> {
+    let mut config = postgres::Config::new();
+    match (TEST_PORT.get(), std::env::var_os(TEST_PORT_ENV)) {
+        // One of the server's backends, which `start_pg` gave the port. The server listens on
+        // what `localhost` resolves to, so try both loopback addresses. Resolving `localhost`
+        // here would make the client start a thread in the backend.
+        (None, Some(port)) => {
+            let port = port
+                .to_str()
+                .and_then(|port| port.parse().ok())
+                .ok_or_else(|| eyre!("{TEST_PORT_ENV} is not a port number: {port:?}"))?;
+            config.host("127.0.0.1").host("::1").port(port);
+        }
+        _ => {
+            let pg_config = get_pg_config()?;
+            config.host(pg_config.host()).port(pg_config.test_port()?);
+        }
+    }
+    let mut client = config
         .user(&get_pg_user())
         .dbname(get_pg_dbname())
         .connect(postgres::NoTls)
         .wrap_err("Error connecting to Postgres")?;
 
-    let sid_query_result = query_wrapper(
-        Some("SELECT to_hex(trunc(EXTRACT(EPOCH FROM backend_start))::integer) || '.' || to_hex(pid) AS sid FROM pg_stat_activity WHERE pid = pg_backend_pid();".to_string()),
-        Some(&[]),
-        |query, query_params| client.query(&query.unwrap(), query_params.unwrap()),
-    )
-    .wrap_err("There was an issue attempting to get the session ID from Postgres")?;
+    let sid_query_result = client
+        .query(SESSION_ID_QUERY, &[])
+        .wrap_err("There was an issue attempting to get the session ID from Postgres")?;
 
     let session_id = match sid_query_result.first() {
         Some(row) => row.get::<&str, &str>("sid").to_string(),
         None => Err(eyre!("Failed to obtain a client Session ID from Postgres"))?,
     };
 
-    query_wrapper(Some("SET log_min_messages TO 'INFO';".to_string()), None, |query, _| {
-        client.simple_query(query.unwrap().as_str())
-    })
-    .wrap_err("Postgres Client setup failed to SET log_min_messages TO 'INFO'")?;
-
-    query_wrapper(Some("SET log_min_duration_statement TO 1000;".to_string()), None, |query, _| {
-        client.simple_query(query.unwrap().as_str())
-    })
-    .wrap_err("Postgres Client setup failed to SET log_min_duration_statement TO 1000;")?;
-
-    query_wrapper(Some("SET log_statement TO 'all';".to_string()), None, |query, _| {
-        client.simple_query(query.unwrap().as_str())
-    })
-    .wrap_err("Postgres Client setup failed to SET log_statement TO 'all';")?;
-
     Ok((client, session_id))
 }
 
 fn install_extension() -> eyre::Result<()> {
-    let profile = std::env::var("PGRX_BUILD_PROFILE").unwrap_or("debug".into());
-    let no_schema = std::env::var("PGRX_NO_SCHEMA").unwrap_or("false".into()) == "true";
+    let profile = std::env::var("PGRX_BUILD_PROFILE").unwrap_or_else(|_| "debug".into());
+    let no_schema = std::env::var("PGRX_NO_SCHEMA").is_ok_and(|v| v == "true");
     let mut features = std::env::var("PGRX_FEATURES")
         .unwrap_or("".to_string())
         .split_ascii_whitespace()
@@ -301,9 +328,8 @@ fn install_extension() -> eyre::Result<()> {
         .collect::<HashSet<_>>();
     features.insert("pg_test".into());
 
-    let no_default_features =
-        std::env::var("PGRX_NO_DEFAULT_FEATURES").unwrap_or("false".to_string()) == "true";
-    let all_features = std::env::var("PGRX_ALL_FEATURES").unwrap_or("false".to_string()) == "true";
+    let no_default_features = std::env::var("PGRX_NO_DEFAULT_FEATURES").is_ok_and(|v| v == "true");
+    let all_features = std::env::var("PGRX_ALL_FEATURES").is_ok_and(|v| v == "true");
 
     let pg_version = format!("pg{}", pg_sys::get_pg_major_version_string());
     let pgrx = Pgrx::from_config()?;
@@ -312,12 +338,12 @@ fn install_extension() -> eyre::Result<()> {
 
     features.extend(cargo_test_args.features.iter().cloned());
 
-    let mut command = cargo_pgrx();
+    let mut command = cargo_pgrx()?;
     command
         .arg("install")
         .arg("--test")
         .arg("--pg-config")
-        .arg(pg_config.path().ok_or(eyre!("No pg_config found"))?)
+        .arg(pg_config.path().ok_or_else(|| eyre!("No pg_config found"))?)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .env("CARGO_TARGET_DIR", get_target_dir()?);
@@ -437,8 +463,10 @@ fn maybe_make_pgdata<P: AsRef<Path>>(pgdata: P) -> eyre::Result<bool> {
 
 fn initdb(postgresql_conf: Vec<&'static str>) -> eyre::Result<()> {
     let pgdata = get_pgdata_path()?;
+    let socket_dir = get_socket_dir_path();
 
     let need_initdb = maybe_make_pgdata(&pgdata)?;
+    make_socket_dir(&socket_dir)?;
 
     if need_initdb {
         let pg_config = get_pg_config()?;
@@ -482,21 +510,38 @@ fn initdb(postgresql_conf: Vec<&'static str>) -> eyre::Result<()> {
         println!("{} initializing database", "    Finished".bold().green());
     }
 
-    modify_postgresql_conf(pgdata, postgresql_conf)
+    modify_postgresql_conf(pgdata, socket_dir, postgresql_conf)
 }
 
-fn modify_postgresql_conf(pgdata: PathBuf, postgresql_conf: Vec<&'static str>) -> eyre::Result<()> {
-    let mut contents = String::new();
+fn make_socket_dir(socket_dir: &Path) -> eyre::Result<()> {
+    if let Some(runas) = get_runas() {
+        let mut mkdir = sudo_command(&runas);
+        mkdir.arg("mkdir").arg("-p").arg(socket_dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let command_str = format!("{mkdir:?}");
+        println!("{} {}", "     Running".bold().green(), command_str);
 
-    contents.push_str("log_line_prefix='[%m] [%p] [%c]: '\n");
-    contents.push_str(&format!(
-        "unix_socket_directories = '{}'\n",
-        pgdata.parent().unwrap().display().to_string().replace("\\", "\\\\")
-    ));
-    for setting in postgresql_conf {
-        contents.push_str(&format!("{setting}\n"));
+        let output = mkdir.output()?;
+        if !output.status.success() {
+            return Err(eyre!(
+                "failed to create the Postgres socket directory at `{}`:\n{}{}",
+                socket_dir.display().yellow(),
+                String::from_utf8(output.stdout).unwrap(),
+                String::from_utf8(output.stderr).unwrap()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(socket_dir)?;
     }
 
+    Ok(())
+}
+
+fn modify_postgresql_conf(
+    pgdata: PathBuf,
+    socket_dir: PathBuf,
+    postgresql_conf: Vec<&'static str>,
+) -> eyre::Result<()> {
+    let contents = postgresql_conf_contents(&socket_dir, &postgresql_conf);
     let postgresql_auto_conf = pgdata.join("postgresql.auto.conf");
 
     if let Some(runas) = get_runas() {
@@ -525,7 +570,30 @@ fn modify_postgresql_conf(pgdata: PathBuf, postgresql_conf: Vec<&'static str>) -
     Ok(())
 }
 
-fn start_pg(loglines: LogLines) -> eyre::Result<String> {
+// These are pgrx's test-cluster defaults. They are written before the
+// extension's `postgresql_conf_options()` so extension-provided settings can
+// override them in the generated Postgres configuration.
+const PGRX_POSTGRESQL_CONF_DEFAULTS: &[&str] =
+    &["log_min_messages = info", "log_min_duration_statement = 1000", "log_statement = 'all'"];
+
+fn postgresql_conf_contents(socket_dir: &Path, postgresql_conf: &[&str]) -> String {
+    let mut contents = String::new();
+
+    contents.push_str("log_line_prefix='[%m] [%p] [%c]: '\n");
+    contents.push_str(&format!(
+        "unix_socket_directories = '{}'\n",
+        socket_dir.display().to_string().replace("\\", "\\\\")
+    ));
+    // PostgreSQL applies repeated settings in file order, so put pgrx's
+    // defaults first and let extension options override them below.
+    for setting in PGRX_POSTGRESQL_CONF_DEFAULTS.iter().chain(postgresql_conf) {
+        contents.push_str(&format!("{setting}\n"));
+    }
+
+    contents
+}
+
+fn start_pg(loglines: LogLines, port_reservation: PortReservation) -> eyre::Result<String> {
     wait_for_pidfile()?;
 
     #[cfg(target_family = "unix")]
@@ -538,40 +606,45 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
     let pg_config = get_pg_config()?;
     let pg_ctl = pg_config.pg_ctl_path()?;
 
+    // A script beside this run's PGDATA that starts the postmaster under valgrind.
     let postmaster_path = if use_valgrind() {
-        #[allow(unused_mut)]
-        let mut builder = tempfile::Builder::new();
-        #[cfg(target_family = "unix")]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permission = std::fs::Permissions::from_mode(0o700);
-            builder.permissions(permission);
-        }
-        let mut file = builder.tempfile()?;
-        file.write_all(b"#!/usr/bin/sh\n")?;
-        let mut command = Command::new("valgrind");
+        let path = get_pgdata_path()?
+            .with_file_name(format!("{}-valgrind-postmaster", test_invocation_dir_name()));
+        let mut command = Command::new("exec");
+        command.arg("valgrind");
         command.arg("--leak-check=no");
         command.arg("--gen-suppressions=all");
         command.arg("--time-stamp=yes");
         command.arg("--error-markers=VALGRINDERROR-BEGIN,VALGRINDERROR-END");
         command.arg("--trace-children=yes");
-        if let Ok(path) = valgrind_suppressions_path(&pg_config) {
-            if let Ok(true) = std::fs::exists(&path) {
-                command.arg(format!("--suppressions={}", path.display()));
-            }
+        if let Ok(path) = valgrind_suppressions_path(&pg_config)
+            && let Ok(true) = std::fs::exists(&path)
+        {
+            command.arg(format!("--suppressions={}", path.display()));
         }
         command.arg(pg_config.postmaster_path()?.display().to_string());
-        file.write_all(format!("{command:?}").as_bytes())?;
-        file.write_all(b" \"$@\"\n")?;
-        Some(file.into_temp_path())
+        std::fs::write(&path, format!("#!/usr/bin/sh\n{command:?} \"$@\"\n"))?;
+        #[cfg(target_family = "unix")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Some(path)
     } else {
         None
     };
 
+    let test_port = pg_config.test_port().expect("unable to determine test port");
+    println!(
+        "{} test Postgres on port {}",
+        "    Starting".bold().green(),
+        test_port.to_string().bold().cyan()
+    );
+
     let postmaster_args = vec![
         "-i".into(),
         "-p".into(),
-        pg_config.test_port().expect("unable to determine test port").to_string(),
+        test_port.to_string(),
         "-h".into(),
         pg_config.host().into(),
         "-c".into(),
@@ -603,11 +676,15 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
                 cmd.arg(env_as_arg);
             }
         }
+        // and the port, which `client()` reads in the backends
+        cmd.arg(format!("{TEST_PORT_ENV}={test_port}"));
         // now we can add the `pg_ctl` as the command for `sudo` to execute
         cmd.arg(pg_ctl);
         cmd
     } else {
-        Command::new(pg_ctl)
+        let mut cmd = Command::new(pg_ctl);
+        cmd.env(TEST_PORT_ENV, test_port.to_string());
+        cmd
     };
     command
         .stdout(Stdio::piped())
@@ -620,10 +697,7 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
         .arg("-l")
         .arg(pipe.path());
     if let Some(postmaster_path) = postmaster_path.as_ref() {
-        command
-            .arg("-W") // pg_ctl cannot detect if postmaster starts
-            .arg("-p")
-            .arg(postmaster_path);
+        command.arg("-p").arg(postmaster_path);
     }
     #[cfg(target_os = "windows")]
     {
@@ -632,6 +706,9 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
     }
 
     let command_str = format!("{command:?}");
+
+    // release the port so postgres can bind it
+    drop(port_reservation);
 
     #[cfg(target_family = "unix")]
     let (output, mut pipe) = {
@@ -657,10 +734,10 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
             use std::io::Read;
             let mut buffer = vec![0u8; 4096];
             let mut result = Vec::new();
-            if let Ok(n) = pipe.read(&mut buffer) {
-                if n > 0 {
-                    result.extend(&buffer[..n]);
-                }
+            if let Ok(n) = pipe.read(&mut buffer)
+                && n > 0
+            {
+                result.extend(&buffer[..n]);
             }
             result
         };
@@ -671,8 +748,14 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
             String::from_utf8(log).unwrap()
         );
     }
+    // The postmaster is running, so its valgrind script is no longer needed.
+    if let Some(path) = postmaster_path {
+        let _ = std::fs::remove_file(path);
+    }
 
     add_shutdown_hook(|| {
+        let pgdata = get_pgdata_path().unwrap();
+
         let pg_config = get_pg_config().unwrap();
         let pg_ctl = pg_config.pg_ctl_path().unwrap();
 
@@ -688,7 +771,7 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
             .stderr(Stdio::piped())
             .arg("stop")
             .arg("-D")
-            .arg(get_pgdata_path().unwrap().to_str().unwrap())
+            .arg(pgdata.to_str().unwrap())
             .arg("-m")
             .arg("fast");
         let command_str = format!("{command:?}");
@@ -700,6 +783,10 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
                 String::from_utf8(output.stderr).unwrap()
             );
         }
+
+        // clean up the per-invocation PGDATA directory
+        let _ = std::fs::remove_dir_all(&pgdata);
+        let _ = std::fs::remove_dir_all(get_socket_dir_path());
     });
 
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -717,7 +804,10 @@ fn start_pg(loglines: LogLines) -> eyre::Result<String> {
                 if sender.send(session_id.clone()).is_err() {
                     // The channel is closed.  This is really early in the startup process
                     // and likely indicates that a test crashed Postgres
-                    panic!("{}: `monitor_pg()`:  failed to send back session_id `{session_id}`.  Did Postgres crash?", "ERROR".red().bold());
+                    panic!(
+                        "{}: `monitor_pg()`:  failed to send back session_id `{session_id}`.  Did Postgres crash?",
+                        "ERROR".red().bold()
+                    );
                 }
                 is_started_yet = true;
             }
@@ -767,7 +857,10 @@ fn wait_for_pidfile() -> Result<(), eyre::Report> {
     while pidfile.exists() {
         if retries > MAX_PIDFILE_RETRIES {
             // break out and try to start postgres anyways, maybe it'll report a decent error about what's going on
-            eprintln!("`{}` has existed for ~10s.  There might be some problem with the pgrx testing Postgres instance", pidfile.display());
+            eprintln!(
+                "`{}` has existed for ~10s.  There might be some problem with the pgrx testing Postgres instance",
+                pidfile.display()
+            );
             break;
         }
         eprintln!("`{}` still exists.  Waiting...", pidfile.display());
@@ -818,15 +911,17 @@ fn dropdb() -> eyre::Result<()> {
 }
 
 fn create_extension() -> eyre::Result<()> {
-    let (mut client, _) = client()?;
+    let mut client = connect()?;
     let extension_name = get_extension_name()?;
 
-    query_wrapper(Some(format!("CREATE EXTENSION {extension_name} CASCADE;")), None, |query, _| {
-        client.simple_query(query.unwrap().as_str())
-    })
-    .wrap_err(format!(
-        "There was an issue creating the extension '{extension_name}' in Postgres: "
-    ))?;
+    // Keep the shared test schema outside extension membership. Dependencies loaded
+    // by CASCADE can then install their own test objects into the same schema.
+    query_wrapper(&mut client, "CREATE SCHEMA IF NOT EXISTS tests;")
+        .wrap_err("There was an issue creating the shared 'tests' schema in Postgres")?;
+
+    query_wrapper(&mut client, &format!("CREATE EXTENSION {extension_name} CASCADE;")).wrap_err(
+        format!("There was an issue creating the extension '{extension_name}' in Postgres: "),
+    )?;
 
     Ok(())
 }
@@ -846,13 +941,11 @@ fn get_extension_name() -> eyre::Result<String> {
     // Cargo.toml is case sensitive atm so this is ok.
     // https://github.com/rust-lang/cargo/issues/45
     let path = PathBuf::from(dir).join("Cargo.toml");
-    let name = pgrx_pg_config::cargo::read_manifest(path)?.lib_name()?;
+    let name = pgrx_pg_config::cargo::lib_name(path)?;
     Ok(name)
 }
 
 fn get_pgdata_path() -> eyre::Result<PathBuf> {
-    // Note that this path is turned into an entry in the unix_socket_directories config.
-    // Each path has a low limit in maximum bytes, so we should avoid adding needless characters.
     let mut pgdata_base =
         std::env::var("CARGO_PGRX_TEST_PGDATA").map(PathBuf::from).unwrap_or_else(|_| {
             let mut target_dir = get_target_dir()
@@ -862,9 +955,30 @@ fn get_pgdata_path() -> eyre::Result<PathBuf> {
             target_dir
         });
 
-    // append the postgres version number
-    pgdata_base.push(format!("{}", pg_sys::get_pg_major_version_num()));
+    // each invocation gets its own PGDATA so parallel test runs don't collide
+    pgdata_base.push(test_invocation_dir_name());
     Ok(pgdata_base)
+}
+
+fn get_socket_dir_path() -> PathBuf {
+    let mut socket_dir = default_socket_dir_base();
+    socket_dir.push(format!("pgrx-test-sockets-{}", test_invocation_dir_name()));
+    socket_dir
+}
+
+#[cfg(target_family = "unix")]
+fn default_socket_dir_base() -> PathBuf {
+    // Keep Unix-domain socket paths short and avoid workspace mount semantics.
+    PathBuf::from("/tmp")
+}
+
+#[cfg(not(target_family = "unix"))]
+fn default_socket_dir_base() -> PathBuf {
+    std::env::temp_dir()
+}
+
+fn test_invocation_dir_name() -> String {
+    format!("{}-{}", pg_sys::get_pg_major_version_num(), std::process::id())
 }
 
 fn get_pid_file() -> eyre::Result<PathBuf> {
@@ -874,18 +988,14 @@ fn get_pid_file() -> eyre::Result<PathBuf> {
 }
 
 #[inline]
-pub(crate) fn get_pg_dbname() -> &'static str {
+pub fn get_pg_dbname() -> &'static str {
     "pgrx_tests"
 }
 
-pub(crate) fn get_pg_user() -> String {
-    #[cfg(target_family = "unix")]
-    let varname = "USER";
-    #[cfg(target_os = "windows")]
-    let varname = "USERNAME";
+pub fn get_pg_user() -> String {
     get_runas().unwrap_or_else(|| {
-        std::env::var(varname)
-            .unwrap_or_else(|_| panic!("USER environment var is unset or invalid UTF-8"))
+        pgrx_pg_config::os_user_name()
+            .unwrap_or_else(|error| panic!("could not determine the PostgreSQL user: {error:?}"))
     })
 }
 
@@ -918,17 +1028,27 @@ pub fn get_named_capture(
     regex.captures(against).map(|cap| cap[name].to_string())
 }
 
-fn get_cargo_test_features() -> eyre::Result<clap_cargo::Features> {
-    let mut features = clap_cargo::Features::default();
-    let cargo_user_args = get_cargo_args();
+/// The feature flags given to the `cargo test` command that started this test binary.
+#[derive(Default)]
+struct CargoTestFeatures {
+    features: Vec<String>,
+    all_features: bool,
+    no_default_features: bool,
+}
+
+fn get_cargo_test_features() -> eyre::Result<CargoTestFeatures> {
+    let mut features = CargoTestFeatures::default();
+    let cargo_user_args = get_cargo_args()?;
     let mut iter = cargo_user_args.iter();
     while let Some(part) = iter.next() {
         match part.as_str() {
             "--no-default-features" => features.no_default_features = true,
             "--features" => {
-                let configured_features = iter.next().ok_or(eyre!(
-                    "no `--features` specified in the cargo argument list: {cargo_user_args:?}"
-                ))?;
+                let configured_features = iter.next().ok_or_else(|| {
+                    eyre!(
+                        "no `--features` specified in the cargo argument list: {cargo_user_args:?}"
+                    )
+                })?;
                 features.features = configured_features
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
                     .map(|s| s.to_string())
@@ -942,9 +1062,10 @@ fn get_cargo_test_features() -> eyre::Result<clap_cargo::Features> {
     Ok(features)
 }
 
-fn get_cargo_args() -> Vec<String> {
+fn get_cargo_args() -> eyre::Result<Vec<String>> {
     // setup the sysinfo crate's "System"
-    let mut system = System::new_all();
+    let mut system =
+        System::new_all().wrap_err("couldn't read the process list to find `cargo test`")?;
     system.refresh_all();
 
     // starting with our process, look for the full set of arguments for the top-most "cargo" command
@@ -958,45 +1079,98 @@ fn get_cargo_args() -> Vec<String> {
     //
     // we're interested in the first arguments the **user** gave to cargo, so `framework.rs`
     // can later figure out which set of features to pass to `cargo pgrx`
-    let mut pid = Pid::from(std::process::id() as usize);
-    while let Some(process) = system.process(pid) {
+    let this = Pid::from(std::process::id() as usize);
+    let ancestry = ancestry(this, |pid| {
+        system.process(pid).map(|process| (process.parent(), process.start_time()))
+    });
+    for process in ancestry.into_iter().filter_map(|pid| system.process(pid)) {
         // only if it's "cargo"... (This works for now, but just because `cargo`
-        // is at the end of the path. How *should* this handle `CARGO`?)
+        // is at the end of the path. How *should* this handle `CARGO`?)
         if process.exe().is_some_and(|p| p.ends_with("cargo") || p.ends_with("cargo.exe")) {
             // ... and only if it's "cargo test"...
             if process.cmd().iter().any(|arg| arg == "test")
                 && !process.cmd().iter().any(|arg| arg == "pgrx")
             {
                 // ... do we want its args
-                return process.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect();
+                return Ok(process
+                    .cmd()
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect());
             }
-        }
-
-        // and we want to keep going to find the top-most "cargo" process in our tree
-        match process.parent() {
-            Some(parent_pid) => pid = parent_pid,
-            None => break,
         }
     }
 
-    Vec::new()
+    Ok(Vec::new())
 }
 
-// TODO: this would be a good place to insert a check invoking to see if
-// `cargo-pgrx` is a crate in the local workspace, and use it instead.
-fn cargo_pgrx() -> Command {
+/// The process `pid` and its ancestors, nearest first, as far as they can be trusted.
+///
+/// `lookup` gives a running process's recorded parent and its start time in seconds. A
+/// process keeps its parent's id after the parent exits, and Windows soon gives that id to a
+/// new process, which can be one of this process's own descendants. Following recorded
+/// parents can therefore lead to an unrelated process, or around a cycle that never ends. An
+/// ancestor cannot have started after its descendant, and no process is its own ancestor, so
+/// the walk stops at the first process that breaks either rule.
+fn ancestry(pid: Pid, lookup: impl Fn(Pid) -> Option<(Option<Pid>, u64)>) -> Vec<Pid> {
+    let mut ancestry = Vec::new();
+    let mut next = Some(pid);
+    let mut descendant_started = u64::MAX;
+    while let Some(pid) = next
+        && let Some((parent, started)) = lookup(pid)
+        && started <= descendant_started
+        && !ancestry.contains(&pid)
+    {
+        ancestry.push(pid);
+        descendant_started = started;
+        next = parent;
+    }
+    ancestry
+}
+
+fn cargo_pgrx() -> eyre::Result<Command> {
+    let mut command = cargo_pgrx_command()?;
+    // This test binary's package variables would make every nested Cargo build look changed.
+    pgrx_pg_config::cargo::remove_package_env(&mut command);
+    Ok(command)
+}
+
+fn cargo_pgrx_command() -> eyre::Result<Command> {
     fn var_path(s: &str) -> Option<PathBuf> {
         std::env::var_os(s).map(PathBuf::from)
     }
-    // Use `CARGO_PGRX` (set by `cargo-pgrx` on first run), then fall back to
-    // `cargo-pgrx` if it is on the path, then `$CARGO pgrx`
-    let cargo_pgrx = var_path("CARGO_PGRX")
-        .or_else(|| find_on_path("cargo-pgrx"))
-        .or_else(|| var_path("CARGO"))
-        .unwrap_or_else(|| "cargo".into());
-    let mut cmd = Command::new(cargo_pgrx);
-    cmd.arg("pgrx");
-    cmd
+
+    if let Some(cargo_pgrx) = var_path("CARGO_PGRX") {
+        let mut command = Command::new(cargo_pgrx);
+        command.arg("pgrx");
+        return Ok(command);
+    }
+
+    if let Some(command) = workspace_cargo_pgrx(var_path("CARGO"))? {
+        return Ok(command);
+    }
+
+    let cargo_pgrx =
+        find_on_path("cargo-pgrx").or_else(|| var_path("CARGO")).unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo_pgrx);
+    command.arg("pgrx");
+    Ok(command)
+}
+
+fn workspace_cargo_pgrx(cargo: Option<PathBuf>) -> eyre::Result<Option<Command>> {
+    let workspace_root = match Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        Some(path) => path,
+        None => return Ok(None),
+    };
+    let manifest_path = workspace_root.join("cargo-pgrx/Cargo.toml");
+
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+
+    let mut command = Command::new(cargo.unwrap_or_else(|| "cargo".into()));
+    command.arg("run").arg("--manifest-path").arg(manifest_path).arg("--").arg("pgrx");
+    Ok(Some(command))
 }
 
 fn find_on_path(program: &str) -> Option<PathBuf> {
@@ -1019,12 +1193,208 @@ fn sudo_command<U: AsRef<OsStr>>(user: U) -> Command {
     sudo
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env::consts::EXE_SUFFIX;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+    use tempfile::tempdir;
+
+    /// A process table for [`ancestry`]: each process's id, recorded parent and start time.
+    fn processes(
+        table: &[(usize, Option<usize>, u64)],
+    ) -> impl Fn(Pid) -> Option<(Option<Pid>, u64)> {
+        move |pid| {
+            table
+                .iter()
+                .find(|(id, ..)| Pid::from(*id) == pid)
+                .map(|(_, parent, started)| (parent.map(Pid::from), *started))
+        }
+    }
+
+    #[test]
+    fn ancestry_follows_live_parents_to_the_root() {
+        let table = [(40, Some(30), 300), (30, Some(20), 200), (20, None, 100)];
+        assert_eq!(ancestry(Pid::from(40), processes(&table)), [40, 30, 20].map(Pid::from));
+        // A recorded parent that has exited ends the walk.
+        let orphan = [(40, Some(30), 300)];
+        assert_eq!(ancestry(Pid::from(40), processes(&orphan)), [Pid::from(40)]);
+    }
+
+    #[test]
+    fn ancestry_stops_at_a_reused_parent_id() {
+        // Process 20's parent exited, and its id, 40, now belongs to 20's own grandchild. The
+        // recorded parents form a cycle, which would otherwise never end.
+        let cycle = [(40, Some(30), 300), (30, Some(20), 200), (20, Some(40), 100)];
+        assert_eq!(ancestry(Pid::from(40), processes(&cycle)), [40, 30, 20].map(Pid::from));
+        // The same within one second, where start times cannot tell the processes apart.
+        let simultaneous = [(40, Some(30), 100), (30, Some(40), 100)];
+        assert_eq!(ancestry(Pid::from(40), processes(&simultaneous)), [40, 30].map(Pid::from));
+        // A reused id that belongs to a younger, unrelated process is not an ancestor.
+        let unrelated = [(40, Some(30), 300), (30, Some(99), 200), (99, None, 400)];
+        assert_eq!(ancestry(Pid::from(40), processes(&unrelated)), [40, 30].map(Pid::from));
+    }
+
+    // The process environment is global, so tests that mutate it must not run
+    // concurrently or they'll clobber each other's variables mid-test.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(String, Option<OsString>)>,
+        // Held for the lifetime of the guard so env mutations are serialized.
+        // Declared last so it's released only after `saved` is restored in Drop.
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn apply(updates: &[(&str, Option<&OsStr>)]) -> Self {
+            // Recover from a poisoned lock: a test panicking while holding it
+            // doesn't leave the environment in a state we can't restore.
+            let lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut saved = Vec::with_capacity(updates.len());
+
+            for (key, value) in updates {
+                let key_string = (*key).to_string();
+                saved.push((key_string.clone(), std::env::var_os(key)));
+                match value {
+                    Some(value) => unsafe { std::env::set_var(&key_string, value) },
+                    None => unsafe { std::env::remove_var(&key_string) },
+                }
+            }
+
+            Self { saved, _lock: lock }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.iter().rev() {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    fn command_args(command: &Command) -> Vec<OsString> {
+        command.get_args().map(|arg| arg.to_os_string()).collect()
+    }
+
+    #[test]
+    fn pgrx_postgresql_conf_defaults_precede_extension_options() {
+        let contents = postgresql_conf_contents(
+            Path::new("/tmp/pgrx-test-socket"),
+            &["log_min_messages = debug1"],
+        );
+
+        assert!(contents.contains("log_min_duration_statement = 1000\n"));
+        assert!(contents.contains("log_statement = 'all'\n"));
+
+        let pgrx_default = contents
+            .find("log_min_messages = info\n")
+            .expect("pgrx default log_min_messages setting");
+        let extension_override = contents
+            .find("log_min_messages = debug1\n")
+            .expect("extension log_min_messages setting");
+
+        assert!(pgrx_default < extension_override);
+    }
+
+    #[test]
+    fn test_pgdata_path_preserves_per_invocation_suffix() {
+        let tempdir = tempdir().expect("tempdir");
+        let _env = EnvGuard::apply(&[("CARGO_PGRX_TEST_PGDATA", Some(tempdir.path().as_os_str()))]);
+
+        let pgdata = get_pgdata_path().expect("pgdata path");
+
+        assert_eq!(pgdata, tempdir.path().join(test_invocation_dir_name()));
+    }
+
+    #[test]
+    fn test_socket_dir_is_separate_from_pgdata_parent() {
+        let tempdir = tempdir().expect("tempdir");
+        let _env = EnvGuard::apply(&[("CARGO_PGRX_TEST_PGDATA", Some(tempdir.path().as_os_str()))]);
+
+        let pgdata = get_pgdata_path().expect("pgdata path");
+        let socket_dir = get_socket_dir_path();
+        let expected_suffix = test_invocation_dir_name();
+        let expected_socket_dir_name = format!("pgrx-test-sockets-{expected_suffix}");
+
+        assert_eq!(socket_dir.file_name(), Some(OsStr::new(&expected_socket_dir_name)));
+        assert_ne!(socket_dir, pgdata.parent().expect("pgdata parent"));
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn test_socket_dir_defaults_under_tmp_on_unix() {
+        let socket_dir = get_socket_dir_path();
+
+        assert_eq!(socket_dir.parent(), Some(Path::new("/tmp")));
+    }
+
+    #[test]
+    fn cargo_pgrx_prefers_explicit_override() {
+        let _env = EnvGuard::apply(&[
+            ("CARGO_PGRX", Some(OsStr::new("/tmp/cargo-pgrx-explicit"))),
+            ("CARGO", Some(OsStr::new("/tmp/cargo-bin"))),
+        ]);
+
+        let command = cargo_pgrx().expect("command selection should succeed");
+        assert_eq!(command.get_program(), OsStr::new("/tmp/cargo-pgrx-explicit"));
+        assert_eq!(command_args(&command), vec![OsString::from("pgrx")]);
+    }
+
+    #[test]
+    fn workspace_cargo_pgrx_runs_from_source_even_with_a_target_binary() {
+        let tempdir = tempdir().expect("tempdir");
+        let fake_binary = tempdir.path().join("debug").join(format!("cargo-pgrx{EXE_SUFFIX}"));
+        std::fs::create_dir_all(fake_binary.parent().expect("binary parent")).expect("create dir");
+        std::fs::write(&fake_binary, b"not a real binary").expect("write fake binary");
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace");
+        let _env = EnvGuard::apply(&[
+            ("CARGO_PGRX", None),
+            ("CARGO_TARGET_DIR", Some(tempdir.path().as_os_str())),
+            ("CARGO", Some(OsStr::new("/tmp/cargo-bin"))),
+        ]);
+
+        let command = cargo_pgrx().expect("command selection should succeed");
+        assert_eq!(command.get_program(), OsStr::new("/tmp/cargo-bin"));
+        assert_eq!(command.get_current_dir(), None);
+        assert_eq!(
+            command_args(&command),
+            vec![
+                OsString::from("run"),
+                OsString::from("--manifest-path"),
+                workspace_root.join("cargo-pgrx/Cargo.toml").into_os_string(),
+                OsString::from("--"),
+                OsString::from("pgrx"),
+            ]
+        );
+    }
+}
+
 pub mod pipe {
-    use rand::distr::Alphanumeric;
-    use rand::Rng;
     use std::fs::File;
     use std::io::Error;
     use std::path::{Path, PathBuf};
+
+    /// A random name for a FIFO or named pipe, so concurrent test processes don't collide.
+    fn random_name() -> String {
+        use std::hash::{BuildHasher, RandomState};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::SystemTime;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let hash = RandomState::new().hash_one((
+            std::process::id(),
+            SystemTime::now(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+        ));
+        format!("{hash:016x}")
+    }
 
     #[cfg(target_family = "unix")]
     pub struct UnixFifo {
@@ -1035,9 +1405,7 @@ pub mod pipe {
     impl UnixFifo {
         pub fn create() -> std::io::Result<Self> {
             use std::ffi::CString;
-            let filename: String =
-                rand::rng().sample_iter(Alphanumeric).map(char::from).take(6).collect();
-            let path = format!(r"/tmp/{filename}");
+            let path = format!(r"/tmp/{}", random_name());
             let arg = CString::new(path.clone()).unwrap();
             let mode = libc::S_IRUSR
                 | libc::S_IWUSR
@@ -1093,9 +1461,7 @@ pub mod pipe {
     #[cfg(target_os = "windows")]
     impl WindowsNamedPipe {
         pub fn create() -> std::io::Result<Self> {
-            let filename: String =
-                rand::thread_rng().sample_iter(Alphanumeric).map(char::from).take(6).collect();
-            let path = format!(r"\\.\pipe\{filename}");
+            let path = format!(r"\\.\pipe\{}", random_name());
             let server = unsafe {
                 use std::os::windows::ffi::OsStrExt;
                 use std::os::windows::io::FromRawHandle;

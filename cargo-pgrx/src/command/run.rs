@@ -8,24 +8,25 @@ use std::collections::HashMap;
 //LICENSE All rights reserved.
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+use crate::CommandExecute;
+use crate::cargo::CargoProfile;
 use crate::command::get::get_property;
-use crate::command::install::install_extension;
+use crate::command::install::{Platform, install_extension, warn_if_pg_bench_enabled};
+use crate::command::migrate::UnreleasedFragmentMode;
 use crate::command::regress::Regress;
 use crate::command::start::start_postgres;
 use crate::command::stop::stop_postgres;
 use crate::manifest::{get_package_manifest, pg_config_and_version};
-use crate::profile::CargoProfile;
-use crate::CommandExecute;
 use eyre::eyre;
 use owo_colors::OwoColorize;
-use pgrx_pg_config::{createdb, PgConfig, Pgrx};
+use pgrx_pg_config::{PgConfig, Pgrx, createdb};
 use std::path::{Path, PathBuf};
 
 /// Compile/install extension to a pgrx-managed Postgres instance and start psql
 #[derive(clap::Args, Debug)]
 #[clap(author)]
 pub(crate) struct Run {
-    /// Do you want to run against pg13, pg14, pg15, pg16, pg17, or pg18?
+    /// Do you want to run against pg15, pg16, pg17, pg18, or pg19?
     #[clap(env = "PG_VERSION")]
     pg_version: Option<String>,
     /// The database to connect to (and create if the first time).  Defaults to a database with the same name as the current extension name
@@ -44,8 +45,6 @@ pub(crate) struct Run {
     profile: Option<String>,
     #[clap(flatten)]
     features: clap_cargo::Features,
-    #[clap(long)]
-    target: Option<String>,
     #[clap(from_global, action = ArgAction::Count)]
     verbose: u8,
     /// Use an existing `pgcli` on the $PATH.
@@ -54,11 +53,19 @@ pub(crate) struct Run {
     /// Install without running
     #[clap(long)]
     install_only: bool,
+    #[clap(long)]
+    valgrind: bool,
+    /// Don't assemble unreleased SQL fragments into the installed extension
+    #[clap(long)]
+    no_assemble_unreleased: bool,
+    /// Extra cargo flags forwarded to every `cargo` invocation. Repeatable and split on whitespace: `--cargo=--config=foo` or `--cargo "--offline --frozen"`.
+    #[clap(long = "cargo", value_name = "FLAG", allow_hyphen_values = true)]
+    cargo: Vec<String>,
 }
 
 impl From<&Regress> for Run {
     fn from(regress: &Regress) -> Self {
-        Run {
+        Self {
             pg_version: regress.pg_version.clone(),
             dbname: regress.dbname.clone(),
             package: regress.package.clone(),
@@ -66,10 +73,12 @@ impl From<&Regress> for Run {
             release: regress.release,
             profile: regress.profile.clone(),
             features: regress.features.clone(),
-            target: None,
             verbose: regress.verbose,
             pgcli: false,
             install_only: false,
+            valgrind: regress.valgrind,
+            no_assemble_unreleased: regress.no_assemble_unreleased,
+            cargo: regress.cargo.clone(),
         }
     }
 }
@@ -80,11 +89,23 @@ impl Run {
         create_database: bool,
         postgresql_conf: &HashMap<String, String>,
     ) -> eyre::Result<(PgConfig, String)> {
+        super::reject_removed_pg_version(self.pg_version.as_deref())?;
         let pgrx = Pgrx::from_config()?;
-        let (package_manifest, package_manifest_path) = get_package_manifest(
+
+        // If the first positional arg isn't a recognized PG version (pgXX)
+        // and no dbname was given, treat it as a dbname
+        if let Some(ref v) = self.pg_version
+            && !pgrx.is_feature_flag(v)
+            && self.dbname.is_none()
+        {
+            self.dbname = self.pg_version.take();
+        }
+
+        let (package_manifest, package_manifest_path, target_dir) = get_package_manifest(
             &self.features,
-            self.package.as_ref(),
-            self.manifest_path.as_ref(),
+            self.package.as_deref(),
+            self.manifest_path.as_deref(),
+            &self.cargo,
         )?;
         let (pg_config, _pg_version) = pg_config_and_version(
             &pgrx,
@@ -97,25 +118,30 @@ impl Run {
         let dbname = match &self.dbname {
             Some(dbname) => dbname.clone(),
             None => get_property(&package_manifest_path, "extname")?
-                .ok_or(eyre!("could not determine extension name"))?,
+                .ok_or_else(|| eyre!("could not determine extension name"))?,
         };
         let profile = CargoProfile::from_flags(
             self.profile.as_deref(),
             if self.release { CargoProfile::Release } else { CargoProfile::Dev },
         )?;
 
+        let unreleased_mode = UnreleasedFragmentMode::for_development(self.no_assemble_unreleased);
+
         run(
             &pg_config,
-            self.manifest_path.as_ref(),
-            self.package.as_ref(),
+            self.manifest_path.as_deref(),
+            self.package.as_deref(),
             &package_manifest_path,
             &dbname,
             create_database,
             &profile,
             &self.features,
             self.install_only,
-            self.target.as_deref(),
+            self.valgrind,
+            &target_dir,
             postgresql_conf,
+            unreleased_mode,
+            &self.cargo,
         )?;
 
         Ok((pg_config, dbname))
@@ -125,6 +151,7 @@ impl Run {
 impl CommandExecute for Run {
     #[tracing::instrument(level = "error", skip(self))]
     fn execute(mut self) -> eyre::Result<()> {
+        warn_if_pg_bench_enabled(&self.features, "run");
         let (pg_config, dbname) = self.install(true, &Default::default())?;
 
         // run psql
@@ -139,16 +166,19 @@ impl CommandExecute for Run {
 ))]
 pub(crate) fn run(
     pg_config: &PgConfig,
-    user_manifest_path: Option<impl AsRef<Path>>,
-    user_package: Option<&String>,
+    user_manifest_path: Option<&Path>,
+    user_package: Option<&str>,
     package_manifest_path: &Path,
     dbname: &str,
     create_database: bool,
     profile: &CargoProfile,
     features: &clap_cargo::Features,
     install_only: bool,
-    target: Option<&str>,
+    use_valgrind: bool,
+    target_dir: &Path,
     postgresql_conf: &HashMap<String, String>,
+    unreleased_mode: UnreleasedFragmentMode,
+    cargo_flags: &[String],
 ) -> eyre::Result<()> {
     // stop postgres
     stop_postgres(pg_config)?;
@@ -158,12 +188,15 @@ pub(crate) fn run(
         user_manifest_path,
         user_package,
         package_manifest_path,
-        pg_config,
         profile,
         false,
         None,
         features,
-        target,
+        Platform::Host(pg_config),
+        unreleased_mode,
+        target_dir,
+        cargo_flags,
+        None,
     )?;
 
     if install_only {
@@ -171,7 +204,7 @@ pub(crate) fn run(
     }
 
     // restart postgres
-    start_postgres(pg_config, postgresql_conf)?;
+    start_postgres(pg_config, postgresql_conf, use_valgrind)?;
 
     // create the named database
     if create_database && !createdb(pg_config, dbname, false, true, None)? {
@@ -230,4 +263,49 @@ pub(crate) fn exec_psql(pg_config: &PgConfig, dbname: &str, pgcli: bool) -> eyre
     let output = command.output()?;
     tracing::trace!(status_code = %output.status, command = %command_str, "Finished");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Run;
+    use crate::command::regress::Regress;
+    use clap::Parser;
+
+    /// Mirror the real CLI shape (global `--verbose` on the top-level parser,
+    /// `Regress` as a subcommand) so `Regress`'s `from_global` verbose resolves.
+    #[derive(Parser)]
+    struct Cli {
+        #[arg(short = 'v', long, action = clap::ArgAction::Count, global = true)]
+        verbose: u8,
+        #[command(subcommand)]
+        cmd: Cmd,
+    }
+
+    #[derive(clap::Subcommand)]
+    enum Cmd {
+        Regress(Regress),
+    }
+
+    /// `cargo pgrx regress` builds too, so `--cargo` must be exposed on it and
+    /// forwarded into the `Run` it delegates to. This locks in both: clap parses
+    /// the repeatable flag, and `Run::from(&Regress)` carries it over (not the
+    /// empty vec it used to hard-code).
+    #[test]
+    fn regress_cargo_flags_are_parsed_and_forwarded_to_run() {
+        let cli = Cli::try_parse_from([
+            "cargo-pgrx",
+            "regress",
+            "--cargo",
+            "--offline",
+            "--cargo",
+            "--config=child/.cargo/config.toml",
+        ])
+        .expect("regress should parse repeatable --cargo flags");
+        let Cmd::Regress(regress) = cli.cmd;
+
+        assert_eq!(regress.cargo, vec!["--offline", "--config=child/.cargo/config.toml"]);
+
+        let run = Run::from(&regress);
+        assert_eq!(run.cargo, regress.cargo, "Run::from(&Regress) must forward --cargo");
+    }
 }

@@ -7,12 +7,13 @@
 //LICENSE All rights reserved.
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
-use cargo_metadata::Metadata;
+use crate::target::TargetOs;
+use cargo_metadata::{CrateType, Metadata};
 use cargo_toml::Manifest;
 use clap_cargo::Features;
-use eyre::{eyre, Context};
+use eyre::{Context, eyre};
 use pgrx_pg_config::{PgConfig, PgConfigSelector, Pgrx};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub(crate) enum PgVersionSource {
@@ -36,10 +37,10 @@ impl From<PgVersionSource> for String {
 impl PgVersionSource {
     fn label(&self) -> &String {
         match self {
-            PgVersionSource::CliArgument(s) => s,
-            PgVersionSource::FeatureFlag(s) => s,
-            PgVersionSource::DefaultFeature(s) => s,
-            PgVersionSource::PgConfig(s) => s,
+            Self::CliArgument(s) => s,
+            Self::FeatureFlag(s) => s,
+            Self::DefaultFeature(s) => s,
+            Self::PgConfig(s) => s,
         }
     }
 }
@@ -47,22 +48,65 @@ impl PgVersionSource {
 #[tracing::instrument(skip_all)]
 pub(crate) fn manifest_path(
     metadata: &Metadata,
-    package_name: Option<&String>,
+    package_name: Option<&str>,
 ) -> eyre::Result<PathBuf> {
     let manifest_path = if let Some(package_name) = package_name {
         let found = metadata
             .packages
             .iter()
-            .find(|v| v.name == *package_name)
+            .find(|v| v.name == package_name)
             .ok_or_else(|| eyre!("Could not find package `{package_name}`"))?;
         tracing::debug!(manifest_path = %found.manifest_path, "Found workspace package");
         found.manifest_path.clone().into_std_path_buf()
-    } else {
-        let root = metadata.root_package().ok_or(eyre!(
-            "`pgrx` requires a root package in a workspace when `--package` is not specified."
-        ))?;
+    } else if let Some(root) = metadata.root_package() {
         tracing::debug!(manifest_path = %root.manifest_path, "Found root package");
         root.manifest_path.clone().into_std_path_buf()
+    } else {
+        // No root package — this is a virtual workspace. Try to auto-detect
+        // the single pgrx extension crate among workspace members.
+        let pgrx_members: Vec<_> = metadata
+            .workspace_packages()
+            .into_iter()
+            .filter(|pkg| {
+                // A pgrx extension is a cdylib that depends on pgrx
+                let has_pgrx_dep = pkg.dependencies.iter().any(|dep| dep.name == "pgrx");
+                let is_cdylib = pkg
+                    .targets
+                    .iter()
+                    .any(|target| target.crate_types.iter().any(|ct| *ct == CrateType::CDyLib));
+                has_pgrx_dep && is_cdylib
+            })
+            .collect();
+
+        match pgrx_members.len() {
+            0 => {
+                return Err(eyre!(
+                    "No pgrx extension crate found in this workspace.\n\
+                     Use `--package <name>` to specify the package."
+                ));
+            }
+            1 => {
+                let pkg = pgrx_members[0];
+                use owo_colors::OwoColorize;
+                eprintln!(
+                    "{} pgrx extension crate: {} ({})",
+                    "Auto-detected".bold().green(),
+                    pkg.name.bold().white(),
+                    pkg.manifest_path.as_std_path().display().cyan(),
+                );
+                tracing::debug!(manifest_path = %pkg.manifest_path, "Auto-detected pgrx extension");
+                pkg.manifest_path.clone().into_std_path_buf()
+            }
+            n => {
+                let names: Vec<_> = pgrx_members.iter().map(|p| p.name.as_str()).collect();
+                return Err(eyre!(
+                    "Found {} pgrx extension crates in this workspace: {}.\n\
+                     Use `--package <name>` to select one.",
+                    n,
+                    names.join(", "),
+                ));
+            }
+        }
     };
     Ok(manifest_path)
 }
@@ -75,25 +119,24 @@ pub(crate) fn modify_features_for_version(
     test: bool,
 ) {
     if let Some(features) = features {
-        if let Some(default_features) = manifest.features.get("default") {
-            if !features.no_default_features {
-                // if the user didn't specify `--no-default-features`, which would otherwise indicate
-                // they think they know what they're doing, we need to build an explicit set of features
-                // to use and turn on `--no-default-features`
+        if let Some(default_features) = manifest.features.get("default")
+            && !features.no_default_features
+        {
+            // if the user didn't specify `--no-default-features`, which would otherwise indicate
+            // they think they know what they're doing, we need to build an explicit set of features
+            // to use and turn on `--no-default-features`
 
-                features.no_default_features = true;
-                features.features.extend(
-                    default_features
-                        .iter()
-                        // only include default features that aren't known pgXX version features
-                        .filter(|flag| !pgrx.is_feature_flag(flag))
-                        .cloned(),
-                );
-            }
+            features.no_default_features = true;
+            features.features.extend(
+                default_features
+                    .iter()
+                    // only include default features that aren't known pgXX version features
+                    .filter(|flag| !pgrx.is_feature_flag(flag))
+                    .cloned(),
+            );
         }
 
-        // if we know we're running from the `pgrx-tests/src/framework.rs`, remove any user-specified features
-        // that aren't valid for the manifest
+        // when the pgrx test harness is driving the build, drop feature flags the target manifest doesn't define
         if test {
             features.features.retain(|flag| {
                 if manifest.features.contains_key(flag) || flag == "pgrx/cshim" {
@@ -132,35 +175,25 @@ pub(crate) fn pg_config_and_version(
         } else if let Some(features) = user_features.as_ref() {
             // the user did not give us an explicit Postgres version, so see if there's one in the set
             // of `--feature` flags they gave us
-            for flag in &features.features {
-                if pgrx.is_feature_flag(flag) {
-                    // use the first feature flag that is a Postgres version we support
-                    return Some(PgVersionSource::FeatureFlag(flag.clone()));
-                }
+            if let Some(flag) = features.features.iter().find(|flag| pgrx.is_feature_flag(flag)) {
+                // use the first feature flag that is a Postgres version we support
+                return Some(PgVersionSource::FeatureFlag(flag.clone()));
             }
 
             // user didn't give us a feature flag that is a Postgres version
 
             // if they didn't ask for `--no-default-features` lets see if we have a default
             // postgres version feature specified in the manifest
-            if !features.no_default_features {
-                if let Some(default_features) = manifest.features.get("default") {
-                    for flag in default_features {
-                        if pgrx.is_feature_flag(flag) {
-                            return Some(PgVersionSource::DefaultFeature(flag.clone()));
-                        }
-                    }
-                }
+            if !features.no_default_features
+                && let Some(default_features) = manifest.features.get("default")
+                && let Some(flag) = default_features.iter().find(|flag| pgrx.is_feature_flag(flag))
+            {
+                return Some(PgVersionSource::DefaultFeature(flag.clone()));
             }
-        } else {
-            // lets check the manifest for a default feature
-            if let Some(default_features) = manifest.features.get("default") {
-                for flag in default_features {
-                    if pgrx.is_feature_flag(flag) {
-                        return Some(PgVersionSource::DefaultFeature(flag.clone()));
-                    }
-                }
-            }
+        } else if let Some(default_features) = manifest.features.get("default")
+            && let Some(flag) = default_features.iter().find(|flag| pgrx.is_feature_flag(flag))
+        {
+            return Some(PgVersionSource::DefaultFeature(flag.clone()));
         }
 
         // we cannot determine the Postgres version the user wants to use
@@ -184,36 +217,52 @@ pub(crate) fn pg_config_and_version(
     }
 }
 
+/// The `pg_config` program for a build on this machine: `--pg-config` when given, otherwise
+/// the first `pg_config` on `PATH`.
+pub(crate) fn program_pg_config(explicit: Option<PathBuf>) -> PgConfig {
+    explicit.map_or_else(PgConfig::from_path, PgConfig::new_with_defaults)
+}
+
 pub(crate) fn display_version_info(pg_config: &PgConfig, pg_version: &PgVersionSource) {
     use owo_colors::OwoColorize;
-    eprintln!(
-        "{} {:?} and `pg_config` from {}",
-        "       Using".bold().green(),
-        pg_version.bold().white(),
-        pg_config.path().unwrap().display().cyan()
-    );
+    match pg_config.path() {
+        Some(path) => eprintln!(
+            "{} {:?} and `pg_config` from {}",
+            "       Using".bold().green(),
+            pg_version.bold().white(),
+            path.display().cyan()
+        ),
+        None => eprintln!(
+            "{} {:?} as described by {}",
+            "       Using".bold().green(),
+            pg_version.bold().white(),
+            "the bundle".cyan()
+        ),
+    }
 }
 
 pub(crate) fn get_package_manifest(
     features: &Features,
-    package_name: Option<&String>,
-    manifest_path: Option<impl AsRef<std::path::Path>>,
-) -> eyre::Result<(Manifest, PathBuf)> {
-    let metadata = crate::metadata::metadata(features, manifest_path.as_ref())
+    package_name: Option<&str>,
+    manifest_path: Option<&Path>,
+    cargo_flags: &[String],
+) -> eyre::Result<(Manifest, PathBuf, PathBuf)> {
+    let metadata = crate::metadata::metadata(features, manifest_path, cargo_flags)
         .wrap_err("couldn't get cargo metadata")?;
-    crate::metadata::validate(manifest_path.as_ref(), &metadata)?;
+    crate::metadata::validate(manifest_path, &metadata)?;
     let package_manifest_path = crate::manifest::manifest_path(&metadata, package_name)
         .wrap_err("Couldn't get manifest path")?;
 
     Ok((
         Manifest::from_path(&package_manifest_path).wrap_err("Couldn't parse manifest")?,
         package_manifest_path,
+        metadata.target_directory.into_std_path_buf(),
     ))
 }
 
 pub(crate) fn all_pg_in_both_tomls<'a>(
     manifest: &'a Manifest,
-    pgrx: &Pgrx,
+    pgrx: &'a Pgrx,
 ) -> impl Iterator<Item = eyre::Result<PgConfig>> + 'a {
     // Maybe eventually warn when the Cargo.toml has a version our config.toml doesn't,
     // as it makes sense to further constrain support from the version set pgrx supports,
@@ -230,4 +279,66 @@ pub(crate) fn all_pg_in_both_tomls<'a>(
         // Pass errors along
         _ => true,
     })
+}
+
+/// Names and versions that cargo-pgrx reads from a crate's `Cargo.toml`.
+pub(crate) trait PgrxManifestExt {
+    /// Package name
+    fn package_name(&self) -> eyre::Result<String>;
+
+    /// Package version
+    fn package_version(&self) -> eyre::Result<String>;
+
+    /// Resolved string for target library name, either its lib.name,
+    /// or package name with hyphens replaced with underscore.
+    /// <https://doc.rust-lang.org/cargo/reference/cargo-targets.html#the-name-field>
+    fn lib_name(&self) -> eyre::Result<String>;
+
+    /// The `cdylib` filename cargo writes for `target`, or for the host when
+    /// there is none.
+    fn lib_filename(&self, target: Option<&str>) -> eyre::Result<String>;
+}
+
+impl PgrxManifestExt for Manifest {
+    fn package_name(&self) -> eyre::Result<String> {
+        match &self.package {
+            Some(package) => Ok(package.name.to_owned()),
+            None => Err(eyre!("Could not get [package] from manifest.")),
+        }
+    }
+
+    fn package_version(&self) -> eyre::Result<String> {
+        match &self.package {
+            Some(package) => match &package.version {
+                cargo_toml::Inheritable::Set(version) => Ok(version.to_string()),
+                // This should be impossible to hit, since we use
+                // `Manifest::from_path`, which calls `complete_from_path`,
+                // which is documented as resolving these. That said, I
+                // haven't tested it, and it's not clear how much it
+                // actually matters either way, so we just emit an error
+                // rather than doing something like `unreachable!()`.
+                cargo_toml::Inheritable::Inherited => {
+                    Err(eyre!("Workspace-inherited package version are not currently supported."))
+                }
+            },
+            None => Err(eyre!("Could not get [package] from manifest.")),
+        }
+    }
+
+    fn lib_name(&self) -> eyre::Result<String> {
+        // `cargo_manifest` auto fills lib.name with package.name;
+        // hyphen replaced with underscore if crate type is lib.
+        // So we will always have a lib.name for lib crates.
+        self.package
+            .as_ref()
+            .and(self.lib.as_ref())
+            .and_then(|lib| lib.name.to_owned())
+            .ok_or_else(|| eyre!("Could not get [lib] name from manifest."))
+    }
+
+    fn lib_filename(&self, target: Option<&str>) -> eyre::Result<String> {
+        let os = TargetOs::from_target(target);
+        let lib_name = &self.lib_name()?;
+        Ok(format!("{}{lib_name}.{}", os.dll_prefix(), os.dll_extension()))
+    }
 }

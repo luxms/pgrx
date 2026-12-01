@@ -11,10 +11,10 @@ use pgrx::callconv::{ArgAbi, BoxRet};
 use pgrx::datum::Datum;
 use pgrx::pg_sys::Oid;
 use pgrx::pgrx_sql_entity_graph::metadata::{
-    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+    ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable,
 };
 use pgrx::prelude::*;
-use pgrx::{rust_regtypein, StringInfo};
+use pgrx::{StringInfo, rust_regtypein};
 use std::error::Error;
 use std::ffi::CStr;
 use std::fmt::{Display, Formatter};
@@ -61,15 +61,12 @@ impl Display for HexInt {
 }
 
 unsafe impl SqlTranslatable for HexInt {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        // this is what the SQL type is called when used in a function argument position
-        Ok(SqlMapping::As("hexint".into()))
-    }
-
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        // this is what the SQL type is called when used in a function return type position
-        Ok(Returns::One(SqlMapping::As("hexint".into())))
-    }
+    const TYPE_IDENT: &'static str = pgrx::pgrx_resolved_type!(HexInt);
+    const TYPE_ORIGIN: pgrx::pgrx_sql_entity_graph::metadata::TypeOrigin =
+        pgrx::pgrx_sql_entity_graph::metadata::TypeOrigin::ThisExtension;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Ok(SqlMappingRef::literal("hexint"));
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
+        Ok(ReturnsRef::One(SqlMappingRef::literal("hexint")));
 }
 
 impl FromDatum for HexInt {
@@ -77,11 +74,7 @@ impl FromDatum for HexInt {
     where
         Self: Sized,
     {
-        if is_null {
-            None
-        } else {
-            Some(HexInt { value: datum.value() as _ })
-        }
+        if is_null { None } else { Some(HexInt { value: datum.value() as _ }) }
     }
 }
 

@@ -8,11 +8,11 @@
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
 /// Similar to Rust's `Box<T>` type, `PgBox<T>` also represents heap-allocated memory.
-use crate::{pg_sys, PgMemoryContexts};
+use crate::{PgMemoryContexts, pg_sys};
 use core::fmt::{Debug, Display, Formatter};
 //use std::fmt::{Debug, Error, Formatter};
 use pgrx_sql_entity_graph::metadata::{
-    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+    ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable,
 };
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
@@ -306,7 +306,7 @@ impl<T, AllocatedBy: WhoAllocated> PgBox<T, AllocatedBy> {
 
             // SAFETY:  we just allocated `node` and the trait bound on `T` ensures that it'll have
             // the `type_` field
-            (ptr as *mut _ as *mut pg_sys::Node).as_mut().unwrap_unchecked().type_ = node_tag;
+            pg_sys::NodeSetTag!(ptr.cast::<pg_sys::Node>(), node_tag).get();
             node
         }
     }
@@ -326,8 +326,8 @@ impl<T, AllocatedBy: WhoAllocated> PgBox<T, AllocatedBy> {
     /// Return the boxed pointer, so that it can be passed back into a Postgres function
     #[inline]
     pub fn as_ptr(&self) -> *mut T {
-        match self.ptr.as_ref() {
-            Some(ptr) => unsafe { ptr.clone().as_mut() as *mut T },
+        match self.ptr {
+            Some(ptr) => ptr.as_ptr(),
             None => std::ptr::null_mut(),
         }
     }
@@ -459,19 +459,62 @@ impl<T, AllocatedBy: WhoAllocated> Drop for PgBox<T, AllocatedBy> {
 }
 
 unsafe impl<T: SqlTranslatable> SqlTranslatable for PgBox<T, AllocatedByPostgres> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        T::argument_sql()
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        T::return_sql()
-    }
+    const TYPE_IDENT: &'static str = T::TYPE_IDENT;
+    const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin = T::TYPE_ORIGIN;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = T::ARGUMENT_SQL;
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> = T::RETURN_SQL;
 }
 
 unsafe impl<T: SqlTranslatable> SqlTranslatable for PgBox<T, AllocatedByRust> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        T::argument_sql()
+    const TYPE_IDENT: &'static str = T::TYPE_IDENT;
+    const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin = T::TYPE_ORIGIN;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = T::ARGUMENT_SQL;
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> = T::RETURN_SQL;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_pg_null_is_null() {
+        let pgbox: PgBox<i32> = unsafe { PgBox::from_pg(std::ptr::null_mut()) };
+        assert!(pgbox.is_null());
     }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        T::return_sql()
+
+    #[test]
+    fn from_pg_null_as_ptr_returns_null() {
+        let pgbox: PgBox<i32> = unsafe { PgBox::from_pg(std::ptr::null_mut()) };
+        assert!(pgbox.as_ptr().is_null());
+    }
+
+    #[test]
+    fn from_pg_non_null_is_not_null() {
+        let mut value: i32 = 42;
+        let pgbox: PgBox<i32> = unsafe { PgBox::from_pg(&mut value as *mut i32) };
+        assert!(!pgbox.is_null());
+        assert_eq!(pgbox.as_ptr(), &mut value as *mut i32);
+    }
+
+    #[test]
+    fn from_pg_non_null_as_ptr_matches() {
+        let mut value: i32 = 99;
+        let ptr = &mut value as *mut i32;
+        let pgbox: PgBox<i32> = unsafe { PgBox::from_pg(ptr) };
+        assert_eq!(pgbox.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn into_pg_null_returns_null() {
+        let pgbox: PgBox<i32> = unsafe { PgBox::from_pg(std::ptr::null_mut()) };
+        assert!(pgbox.into_pg().is_null());
+    }
+
+    #[test]
+    fn into_pg_non_null_returns_same_ptr() {
+        let mut value: i32 = 7;
+        let ptr = &mut value as *mut i32;
+        let pgbox: PgBox<i32> = unsafe { PgBox::from_pg(ptr) };
+        assert_eq!(pgbox.into_pg(), ptr);
     }
 }

@@ -7,9 +7,15 @@
 //LICENSE All rights reserved.
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
-use crate::pg_sys;
+#![allow(
+    unused_unsafe,
+    reason = "docs.rs builds replace generated C macros with shells, some of which need no unsafe"
+)]
+
+use crate::{PGRXSharedMemory, pg_sys};
 use core::mem::MaybeUninit;
-use std::{cell::UnsafeCell, marker::PhantomData};
+use core::ops::{Deref, DerefMut};
+use std::cell::UnsafeCell;
 
 /// A Rust locking mechanism which uses a PostgreSQL `slock_t` to lock the data.
 ///
@@ -29,18 +35,17 @@ use std::{cell::UnsafeCell, marker::PhantomData};
 ///     https://github.com/postgres/postgres/blob/1f0c4fa255253d223447c2383ad2b384a6f05854/src/include/storage/spin.h
 #[doc(alias = "slock_t")]
 pub struct PgSpinLock<T> {
-    item: UnsafeCell<T>,
+    data: UnsafeCell<T>,
     lock: UnsafeCell<pg_sys::slock_t>,
 }
 
-// `PgSpinLock` is basically a `Mutex`, so we just need `T` to be `Send` to get
-// `Send` and `Sync`.
-unsafe impl<T: Send> Send for PgSpinLock<T> {}
-unsafe impl<T: Send> Sync for PgSpinLock<T> {}
+unsafe impl<T: PGRXSharedMemory> Sync for PgSpinLock<T> {}
+unsafe impl<T: PGRXSharedMemory> PGRXSharedMemory for PgSpinLock<T> {}
 
 impl<T> PgSpinLock<T> {
     /// Create a new [`PgSpinLock`]. See the type documentation for more info.
     #[inline]
+    #[doc(alias = "SpinLockInit")]
     pub fn new(value: T) -> Self {
         let mut slock = MaybeUninit::zeroed();
         // Safety: We initialize the `slock_t` before use (and it was likely
@@ -48,16 +53,40 @@ impl<T> PgSpinLock<T> {
         // it's probably a primitive integer).
         unsafe {
             pg_sys::SpinLockInit(slock.as_mut_ptr());
-            Self { item: UnsafeCell::new(value), lock: UnsafeCell::new(slock.assume_init()) }
+            Self { data: UnsafeCell::new(value), lock: UnsafeCell::new(slock.assume_init()) }
         }
     }
+}
 
+impl<T: PGRXSharedMemory> PgSpinLock<T> {
     /// Returns true if the spinlock is locked, and false otherwise.
+    ///
+    /// Not available on Postgres 19 or later, which removed `SpinLockFree`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a thread other than the PostgreSQL backend thread, as
+    /// [`PgSpinLock::lock`] does.
+    #[cfg(not(feature = "pg19"))]
     #[inline]
     #[doc(alias = "SpinLockFree")]
     pub fn is_locked(&self) -> bool {
-        // SAFETY: Doesn't actually modify state, despite appearances.
-        unsafe { !pg_sys::SpinLockFree(self.lock.get()) }
+        use pg_sys::__pgrx_c_macros::expression::{CVolatile, Pointer};
+        // With native spinlocks `S_LOCK_FREE` is a plain load, not a guarded native call, so
+        // check the thread here. A read on another thread would race with this process's
+        // `SpinLockAcquire` and `SpinLockRelease`.
+        pg_sys::submodules::thread_check::check_active_thread();
+        // PostgreSQL passes `volatile slock_t *` here. Tag the operand the same way so
+        // `S_LOCK_FREE` performs a volatile load that a polling loop cannot hoist.
+        let lock = Pointer::<CVolatile<pg_sys::__pgrx_c_types::slock_t>>::new(self.lock.get());
+        // SAFETY: `self` keeps the aligned lock initialized by `new` alive. The read goes
+        // through a raw pointer without creating a reference. The thread check above keeps
+        // it on the backend thread, which also makes this process's lock and unlock calls;
+        // other backends change a shared lock from their own processes, as PostgreSQL's own
+        // unlocked `S_LOCK_FREE` reads expect. `S_LOCK_FREE` is a comparison with native
+        // spinlocks and the `bool` result of `s_lock_free_sema` without them, so the macro
+        // returns a Rust `bool` either way.
+        unsafe { !pg_sys::SpinLockFree!(lock) }
     }
 
     /// Returns a lock guard for the spinlock. See the [`PgSpinLockGuard`]
@@ -65,8 +94,10 @@ impl<T> PgSpinLock<T> {
     #[inline]
     #[doc(alias = "SpinLockAcquire")]
     pub fn lock(&self) -> PgSpinLockGuard<'_, T> {
-        unsafe { pg_sys::SpinLockAcquire(self.lock.get()) };
-        PgSpinLockGuard { lock: self, _marker: PhantomData }
+        unsafe {
+            pg_sys::SpinLockAcquire(self.lock.get());
+            PgSpinLockGuard { data: &mut *self.data.get(), lock: self.lock.get() }
+        }
     }
 }
 
@@ -75,33 +106,32 @@ impl<T> PgSpinLock<T> {
 ///
 /// See the documentation of [`PgSpinLock`] for more information.
 pub struct PgSpinLockGuard<'a, T: 'a> {
-    lock: &'a PgSpinLock<T>,
-    // For !Send, variance, etc.
-    _marker: PhantomData<*mut T>,
+    data: &'a mut T,
+    lock: *mut pg_sys::slock_t,
 }
 
-unsafe impl<T: Sync> Sync for PgSpinLockGuard<'_, T> {}
+unsafe impl<T: PGRXSharedMemory> Sync for PgSpinLockGuard<'_, T> {}
 
 impl<T> Drop for PgSpinLockGuard<'_, T> {
     #[inline]
+    #[doc(alias = "SpinLockRelease")]
     fn drop(&mut self) {
-        unsafe { pg_sys::SpinLockRelease(self.lock.lock.get()) };
+        unsafe { pg_sys::SpinLockRelease(self.lock) };
     }
 }
 
-impl<T> core::ops::Deref for PgSpinLockGuard<'_, T> {
+impl<T> Deref for PgSpinLockGuard<'_, T> {
     type Target = T;
+
     #[inline]
     fn deref(&self) -> &T {
-        // Safety: The guard's existence enforces that the lock is locked.
-        unsafe { &*self.lock.item.get() }
+        self.data
     }
 }
 
-impl<T> core::ops::DerefMut for PgSpinLockGuard<'_, T> {
+impl<T> DerefMut for PgSpinLockGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        // Safety: The guard's existence enforces that the lock is locked.
-        unsafe { &mut *self.lock.item.get() }
+        self.data
     }
 }

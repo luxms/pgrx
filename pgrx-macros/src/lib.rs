@@ -14,24 +14,26 @@ use std::collections::HashSet;
 use std::ffi::CString;
 
 use proc_macro2::Ident;
-use quote::{format_ident, quote, ToTokens};
+use quote::{ToTokens, format_ident, quote};
+use syn::parse::Parser;
 use syn::spanned::Spanned;
-use syn::{parse_macro_input, Attribute, Data, DeriveInput, Item, ItemImpl};
+use syn::{Attribute, Data, DeriveInput, Item, ItemImpl, parse_macro_input};
 
 use operators::{deriving_postgres_eq, deriving_postgres_hash, deriving_postgres_ord};
 use pgrx_sql_entity_graph as sql_gen;
 use sql_gen::{
-    parse_extern_attributes, CodeEnrichment, ExtensionSql, ExtensionSqlFile, ExternArgs,
-    PgAggregate, PgCast, PgExtern, PostgresEnum, Schema,
+    Attribute as SqlGenAttribute, CodeEnrichment, ExtensionSql, ExtensionSqlFile, PgAggregate,
+    PgCast, PgExtern, PostgresEnum, Schema,
 };
 
 mod operators;
+mod pg_bench;
 mod rewriter;
 
 /// Declare a function as `#[pg_guard]` to indicate that it is called from a Postgres `extern "C-unwind"`
 /// function so that Rust `panic!()`s (and Postgres `elog(ERROR)`s) will be properly handled by `pgrx`
 #[proc_macro_attribute]
-pub fn pg_guard(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn pg_guard(attr: TokenStream, item: TokenStream) -> TokenStream {
     // get a usable token stream
     let ast = parse_macro_input!(item as syn::Item);
 
@@ -41,7 +43,7 @@ pub fn pg_guard(_attr: TokenStream, item: TokenStream) -> TokenStream {
         Item::ForeignMod(block) => Ok(rewriter::extern_block(block)),
 
         // process top-level functions
-        Item::Fn(func) => rewriter::item_fn_without_rewrite(func),
+        Item::Fn(func) => rewriter::item_fn_without_rewrite(func, attr),
         unknown => Err(syn::Error::new(
             unknown.span(),
             "#[pg_guard] can only be applied to extern \"C-unwind\" blocks and top-level functions",
@@ -59,13 +61,18 @@ pub fn pg_guard(_attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn pg_test(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut stream = proc_macro2::TokenStream::new();
-    let args = parse_extern_attributes(proc_macro2::TokenStream::from(attr.clone()));
 
-    let mut expected_error = None;
-    args.into_iter().for_each(|v| {
-        if let ExternArgs::ShouldPanic(message) = v {
-            expected_error = Some(message)
-        }
+    let parsed_attrs =
+        match syn::punctuated::Punctuated::<SqlGenAttribute, syn::Token![,]>::parse_terminated
+            .parse(attr.clone())
+        {
+            Ok(p) => p,
+            Err(e) => return e.into_compile_error().into(),
+        };
+
+    let expected_error = parsed_attrs.iter().find_map(|a| match a {
+        SqlGenAttribute::ShouldPanic(lit) => Some(lit.value()),
+        _ => None,
     });
 
     let ast = parse_macro_input!(item as syn::Item);
@@ -74,24 +81,19 @@ pub fn pg_test(attr: TokenStream, item: TokenStream) -> TokenStream {
         Item::Fn(mut func) => {
             // Here we need to break out attributes into test and non-test attributes,
             // so the generated #[test] attributes are in the appropriate place.
-            let mut test_attributes = Vec::new();
-            let mut non_test_attributes = Vec::new();
-
-            for attribute in func.attrs.iter() {
-                if let Some(ident) = attribute.path().get_ident() {
-                    let ident_str = ident.to_string();
-
-                    if ident_str == "ignore" || ident_str == "should_panic" {
-                        test_attributes.push(attribute.clone());
-                    } else {
-                        non_test_attributes.push(attribute.clone());
-                    }
-                } else {
-                    non_test_attributes.push(attribute.clone());
-                }
-            }
+            let (test_attributes, non_test_attributes) =
+                func.attrs.into_iter().partition::<Vec<Attribute>, _>(|attr| {
+                    attr.path()
+                        .get_ident()
+                        .is_some_and(|ident| ident == "ignore" || ident == "should_panic")
+                });
 
             func.attrs = non_test_attributes;
+
+            // Save the original ident -- the Rust #[test] function keeps the full
+            // name (Rust has no identifier length limit) so test output is readable.
+            let original_ident = func.sig.ident.clone();
+            maybe_shorten_pg_test_ident(&mut func.sig.ident);
 
             stream.extend(proc_macro2::TokenStream::from(pg_extern(
                 attr,
@@ -104,7 +106,7 @@ pub fn pg_test(attr: TokenStream, item: TokenStream) -> TokenStream {
             };
 
             let sql_funcname = func.sig.ident.to_string();
-            let test_func_name = format_ident!("pg_{}", func.sig.ident);
+            let test_func_name = format_ident!("pg_{}", original_ident);
 
             let attributes = func.attrs;
             let mut att_stream = proc_macro2::TokenStream::new();
@@ -139,11 +141,46 @@ pub fn pg_test(attr: TokenStream, item: TokenStream) -> TokenStream {
                 "#[pg_test] can only be applied to top-level functions",
             )
             .into_compile_error()
-            .into()
+            .into();
         }
     }
 
     stream.into()
+}
+
+/// If `ident` is too long for PostgreSQL's NAMEDATALEN (64 bytes, so 63 usable characters),
+/// replace it with a shortened form: `t{N}_{truncated_original}` where N is a monotonic
+/// counter that guarantees uniqueness within a compilation.
+fn maybe_shorten_pg_test_ident(ident: &mut syn::Ident) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    // Matches pgrx_sql_entity_graph::ident_is_acceptable_to_postgres
+    const POSTGRES_IDENTIFIER_MAX_LEN: usize = 64;
+
+    let original = ident.to_string();
+    if original.len() < POSTGRES_IDENTIFIER_MAX_LEN {
+        return;
+    }
+
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let prefix = format!("t{n}_");
+    let name_budget = (POSTGRES_IDENTIFIER_MAX_LEN - 1) - prefix.len();
+
+    // Truncate at a UTF-8 char boundary (idents are ASCII in practice, but be correct).
+    let mut byte_end = name_budget.min(original.len());
+    while !original.is_char_boundary(byte_end) {
+        byte_end -= 1;
+    }
+    let shortened = format!("{prefix}{}", &original[..byte_end]);
+    *ident = syn::Ident::new(&shortened, ident.span());
+}
+
+/// `#[pg_bench]` functions are in-process Criterion-driven benchmarks that run inside Postgres
+/// during `cargo pgrx bench`.
+#[proc_macro_attribute]
+pub fn pg_bench(attr: TokenStream, item: TokenStream) -> TokenStream {
+    pg_bench::pg_bench(attr, item)
 }
 
 /// Associated macro for `#[pg_test]` to provide context back to your test framework to indicate
@@ -289,7 +326,8 @@ mod dsl {
 }
 ```
 
-File modules (like `mod name;`) aren't able to be supported due to [`rust/#54725`](https://github.com/rust-lang/rust/issues/54725).
+File modules (like `mod name;`) aren't supported: the attribute receives only the `mod name;`
+declaration, not the items in the module's file.
 
 */
 #[proc_macro_attribute]
@@ -474,6 +512,85 @@ pub fn extension_sql_file(input: TokenStream) -> TokenStream {
     wrapped(input).unwrap_or_else(|e: syn::Error| e.into_compile_error().into())
 }
 
+/// Name the extension that the calling crate builds, as `cargo pgrx` does: by the stem of the
+/// one `.control` file next to its `Cargo.toml`, counted as `control_files` counts them.
+///
+/// Expands to a `Result<&'static CStr, &'static str>`, whose error says why there is no name.
+/// The expansion includes every `.control` file it counted, so cargo compiles the crate again
+/// when one of them changes or disappears. Stable Rust has no way to make cargo watch the
+/// directory itself, so adding a `.control` file needs some other change before the crate is
+/// compiled again.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __pgrx_extension_name(_input: TokenStream) -> TokenStream {
+    let dir = match std::env::var_os("CARGO_MANIFEST_DIR") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => return extension_name_error("CARGO_MANIFEST_DIR is not set".into(), &[]),
+    };
+    let controls = match control_files(&dir) {
+        Ok(controls) => controls,
+        Err(e) => {
+            return extension_name_error(format!("cannot read `{}`: {e}", dir.display()), &[]);
+        }
+    };
+    let [control] = controls.as_slice() else {
+        return extension_name_error(
+            format!("expected one .control file in `{}`, found {}", dir.display(), controls.len()),
+            &controls,
+        );
+    };
+    let Some(name) = control.file_stem().and_then(|stem| stem.to_str()) else {
+        return extension_name_error(
+            format!("`{}` is not named in UTF-8", control.display()),
+            &controls,
+        );
+    };
+    let Ok(name) = CString::new(name) else {
+        return extension_name_error(
+            format!("`{}` has a NUL in its name", control.display()),
+            &controls,
+        );
+    };
+    let name = proc_macro2::Literal::c_string(&name);
+    let track = track_files(&controls);
+    quote! {{
+        #track
+        ::core::result::Result::<&'static ::core::ffi::CStr, &'static str>::Ok(#name)
+    }}
+    .into()
+}
+
+/// The `.control` files in `dir`, counted as cargo-pgrx's `find_control_file` counts them: names
+/// that start with `.`, such as editor lock files, do not count, nor does anything other than a
+/// file or a link to one.
+fn control_files(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    Ok(std::fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension() == Some("control".as_ref())
+                && !path.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+                && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        })
+        .collect())
+}
+
+/// Include each of `files` that has a UTF-8 path, which makes cargo compile the crate again when
+/// one of them changes or disappears.
+fn track_files(files: &[std::path::PathBuf]) -> proc_macro2::TokenStream {
+    let paths = files.iter().filter_map(|path| path.to_str());
+    quote! { #(const _: &[u8] = include_bytes!(#paths);)* }
+}
+
+fn extension_name_error(reason: String, controls: &[std::path::PathBuf]) -> TokenStream {
+    let track = track_files(controls);
+    quote! {{
+        #track
+        ::core::result::Result::<&'static ::core::ffi::CStr, &'static str>::Err(#reason)
+    }}
+    .into()
+}
+
 /// Associated macro for `#[pg_extern]` or `#[macro@pg_operator]`.  Used to set the `SEARCH_PATH` option
 /// on the `CREATE FUNCTION` statement.
 #[proc_macro_attribute]
@@ -492,6 +609,7 @@ Optionally accepts the following attributes:
 * `stable`: Corresponds to [`STABLE`](https://www.postgresql.org/docs/current/sql-createfunction.html).
 * `volatile`: Corresponds to [`VOLATILE`](https://www.postgresql.org/docs/current/sql-createfunction.html).
 * `raw`: Corresponds to [`RAW`](https://www.postgresql.org/docs/current/sql-createfunction.html).
+* `support`: Corresponds to [`SUPPORT`](https://www.postgresql.org/docs/current/sql-createfunction.html) and is the Rust path to a function to act as the SUPPORT function
 * `security_definer`: Corresponds to [`SECURITY DEFINER`](https://www.postgresql.org/docs/current/sql-createfunction.html)
 * `security_invoker`: Corresponds to [`SECURITY INVOKER`](https://www.postgresql.org/docs/current/sql-createfunction.html)
 * `parallel_safe`: Corresponds to [`PARALLEL SAFE`](https://www.postgresql.org/docs/current/sql-createfunction.html).
@@ -778,6 +896,12 @@ enum Animal {
 }
 ```
 
+A type with a lifetime parameter borrows from the Datum it is read from, as `&str` does, and
+each of its lifetimes is the Datum's. An argument borrows for the call, and `Array::iter` returns
+values that borrow the array, so `Vec<T>` and `Array::into_iter` are not available for it. Its
+fields may borrow only for its first lifetime, and a type without one must implement
+`serde::de::DeserializeOwned`.
+
 Optionally accepts the following attributes:
 
 * `inoutfuncs(some_in_fn, some_out_fn)`: Define custom in/out functions for the type.
@@ -827,7 +951,7 @@ fn impl_postgres_type(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
             return Err(syn::Error::new(
                 ast.span(),
                 "#[derive(PostgresType)] can only be applied to structs or enums",
-            ))
+            ));
         }
     }
 
@@ -843,6 +967,30 @@ fn impl_postgres_type(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
         None => quote! {'_},
     };
 
+    // A decoded value can borrow from the varlena, and `cbor_decode` lets the caller pick the
+    // lifetime of that borrow. Pick the type's first lifetime, or require a type that borrows
+    // nothing, so that a field that can only borrow for 'static fails to compile.
+    let cbor_decode = match has_lifetimes {
+        Some(param) => {
+            let lt = &param.lifetime;
+            quote! { ::pgrx::datum::cbor_decode::<#lt, _> }
+        }
+        None => quote! { ::pgrx::datum::cbor_decode_owned },
+    };
+
+    // A value unboxed from a `Datum<'dat>` borrows for 'dat, so `Vec<T>` and `Array::into_iter`,
+    // which need `As<'dat> = T` for every 'dat, cannot keep it after freeing the array.
+    let unboxed = if has_lifetimes.is_some() {
+        let args = generics.params.iter().map(|param| match param {
+            syn::GenericParam::Lifetime(_) => quote! { 'dat },
+            syn::GenericParam::Type(param) => param.ident.to_token_stream(),
+            syn::GenericParam::Const(param) => param.ident.to_token_stream(),
+        });
+        quote! { #name<#(#args),*> }
+    } else {
+        quote! { Self }
+    };
+
     // We need another variant of the params for the ArgAbi impl
     let fcx_lt = syn::Lifetime::new("'fcx", proc_macro2::Span::mixed_site());
     let mut generics_with_fcx = generics.clone();
@@ -855,6 +1003,11 @@ fn impl_postgres_type(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
             bounds: syn::parse_quote! { #fcx_lt },
         },
     ));
+    // and on 'fcx outliving each lifetime, so that an argument borrows for the call, not 'static
+    for param in generics.lifetimes() {
+        let lt = &param.lifetime;
+        generics_with_fcx.make_where_clause().predicates.push(syn::parse_quote! { #fcx_lt: #lt });
+    }
     let (impl_gens, ty_gens, where_clause) = generics_with_fcx.split_for_impl();
     let mut impl_gens: syn::Generics = syn::parse_quote! { #impl_gens };
     impl_gens
@@ -899,8 +1052,7 @@ fn impl_postgres_type(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
                         if is_null {
                             None
                         } else {
-                            #[allow(deprecated)]
-                            ::pgrx::datum::cbor_decode(datum.cast_mut_ptr())
+                            #cbor_decode(datum.cast_mut_ptr())
                         }
                     }
 
@@ -922,10 +1074,12 @@ fn impl_postgres_type(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
                     }
                 }
 
+                // SAFETY: `As<'dat>` borrows only for 'dat. `unbox` is for detoasted Datums, such
+                // as array elements, and `cbor_decode` reads those in place.
                 unsafe impl #generics ::pgrx::datum::UnboxDatum for #name #generics {
-                    type As<'dat> = Self where Self: 'dat;
+                    type As<'dat> = #unboxed where Self: 'dat;
                     unsafe fn unbox<'dat>(datum: ::pgrx::datum::Datum<'dat>) -> Self::As<'dat> where Self: 'dat {
-                        <Self as ::pgrx::datum::FromDatum>::from_datum(::core::mem::transmute(datum), false).unwrap()
+                        <#unboxed as ::pgrx::datum::FromDatum>::from_datum(datum.sans_lifetime(), false).unwrap()
                     }
                 }
 
@@ -1011,31 +1165,51 @@ fn impl_postgres_type(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
     if args.contains(&PostgresTypeAttribute::PgBinaryProtocol) {
         // At this time, the `PostgresTypeAttribute` does not impact the way we generate
         // the `recv` and `send` functions.
+        //
+        // Safe code can put any value in an `Internal`, and a Rust caller picks the lifetimes of
+        // the value `recv` returns, so `recv` is unsafe. PostgreSQL meets its contract when it
+        // calls `recv` as the type's receive function, and the `pg_extern` wrapper encodes the
+        // value into a new Datum before it returns.
         stream.extend(quote! {
+            /// Reads a value that `send` wrote.
+            ///
+            /// # Safety
+            ///
+            /// `internal` must point to a `pg_sys::StringInfoData` that nothing else accesses
+            /// during the call, whose `len` is not negative and whose `data` is non-null and
+            /// points to `len` initialized bytes. The value can borrow a copy of those bytes in
+            /// `CurrentMemoryContext`, so its lifetimes must end before that context is reset or
+            /// deleted.
             #[doc(hidden)]
             #[::pgrx::pgrx_macros::pg_extern(immutable, strict, parallel_safe)]
-            pub fn #funcname_recv #generics(
+            pub unsafe fn #funcname_recv #generics(
                 mut internal: ::pgrx::datum::Internal,
             ) -> #name #generics {
+                // SAFETY: the caller passes a StringInfoData that nothing else accesses.
                 let buf = unsafe { internal.get_mut::<::pgrx::pg_sys::StringInfoData>().unwrap() };
 
                 let mut serialized = ::pgrx::StringInfo::new();
 
-                serialized.push_bytes(&[0u8; ::pgrx::pg_sys::VARHDRSZ]); // reserve space for the header
+                serialized.push_bytes(&[0u8; ::pgrx::pg_sys::VARHDRSZ as usize]); // reserve space for the header
+                // SAFETY: the caller passes a non-null `data` that points to `len` initialized bytes.
                 serialized.push_bytes(unsafe {
                     core::slice::from_raw_parts(
                         buf.data as *const u8,
                         buf.len as usize
                     )
                 });
+                buf.cursor = buf.len;
 
                 let size = serialized.len();
                 let varlena = serialized.into_char_ptr();
 
-                unsafe{
-                    ::pgrx::set_varsize_4b(varlena as *mut ::pgrx::pg_sys::varlena, size as i32);
-                    buf.cursor = buf.len;
-                    ::pgrx::datum::cbor_decode(varlena as *mut ::pgrx::pg_sys::varlena)
+                // SAFETY: StringInfo owns the aligned PostgreSQL allocation and initialized
+                // header prefix, and bounds its total size by MaxAllocSize. into_char_ptr
+                // transfers that live allocation in CurrentMemoryContext without freeing it, and
+                // the caller ends the decoded value's lifetimes before that context frees it.
+                unsafe {
+                    ::pgrx::pg_sys::SET_VARSIZE_4B!(varlena as *mut ::pgrx::pg_sys::varlena, size as i32).get();
+                    #cbor_decode(varlena as *mut ::pgrx::pg_sys::varlena)
                 }
             }
             #[doc(hidden)]
@@ -1073,6 +1247,7 @@ pub fn postgres_guc_enum(input: TokenStream) -> TokenStream {
 }
 
 fn impl_guc_enum(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    use std::str::FromStr;
     use syn::parse::Parse;
 
     enum GucEnumAttribute {
@@ -1108,32 +1283,30 @@ fn impl_guc_enum(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let ident = ast.ident.clone();
     let mut config = Vec::new();
     for (index, variant) in data.variants.iter().enumerate() {
-        let default_name = CString::new(variant.ident.to_string())
+        let default_name = CString::from_str(&variant.ident.to_string())
             .expect("the identifier contains a null character.");
         let default_val = index as i32;
         let default_hidden = false;
         let mut name = None;
         let mut hidden = None;
+
         for attr in variant.attrs.iter() {
-            if let Some(ident) = attr.path().get_ident() {
-                if GucEnumAttribute::is_guc_enum_attribute(&ident.to_string()) {
-                    let pair: GucEnumAttribute = syn::parse2(attr.meta.to_token_stream())?;
-                    match pair {
-                        GucEnumAttribute::Name(value) => {
-                            if name.replace(value).is_some() {
-                                return Err(syn::Error::new(
-                                    ast.span(),
-                                    "too many #[name] attributes",
-                                ));
-                            }
+            if let Some(ident) = attr.path().get_ident()
+                && GucEnumAttribute::is_guc_enum_attribute(&ident.to_string())
+            {
+                let pair: GucEnumAttribute = syn::parse2(attr.meta.to_token_stream())?;
+                match pair {
+                    GucEnumAttribute::Name(value) => {
+                        if name.replace(value).is_some() {
+                            return Err(syn::Error::new(ast.span(), "too many #[name] attributes"));
                         }
-                        GucEnumAttribute::Hidden(value) => {
-                            if hidden.replace(value).is_some() {
-                                return Err(syn::Error::new(
-                                    ast.span(),
-                                    "too many #[hidden] attributes",
-                                ));
-                            }
+                    }
+                    GucEnumAttribute::Hidden(value) => {
+                        if hidden.replace(value).is_some() {
+                            return Err(syn::Error::new(
+                                ast.span(),
+                                "too many #[hidden] attributes",
+                            ));
                         }
                     }
                 }
@@ -1330,15 +1503,15 @@ fn impl_aggregate_name(ast: DeriveInput) -> syn::Result<proc_macro2::TokenStream
                 }
                 _ => {
                     return Err(syn::Error::new_spanned(
-                            attr,
-                            "#[aggregate_name] must be in the form `#[aggregate_name = \"string_literal\"]`",
-                        ));
+                        attr,
+                        "#[aggregate_name] must be in the form `#[aggregate_name = \"string_literal\"]`",
+                    ));
                 }
             }
         }
     }
 
-    let name_str = custom_name_value.unwrap_or(name.to_string());
+    let name_str = custom_name_value.unwrap_or_else(|| name.to_string());
 
     let expanded = quote! {
         impl ::pgrx::aggregate::ToAggregateName for #name {
@@ -1393,6 +1566,197 @@ pub fn pgrx(_attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /**
+Declare a function as a GUC hook. This takes one argument: `show`, `check`, or `assign`.
+
+The first parameter of `check` and `assign` hooks must implement `pgrx::guc::GucValue`.
+
+Examples:
+```rust,ignore
+#[pg_guc_hook(show)]
+fn my_show_hook() -> String {
+    "CUSTOM_VALUE".to_string()
+}
+
+#[pg_guc_hook(check)]
+fn my_check_hook(newval: i32) -> Result<(), GucCheckError> {
+    // accept or reject newval
+}
+
+#[pg_guc_hook(assign)]
+fn my_assign_hook(newval: i32) {
+    // do more now that every change is accepted
+}
+```
+
+# Check Hooks
+
+This macro adapts check hooks of multiple forms.
+
+The simplest of these takes a single argument and returns a `bool`.
+- `true` means the value is valid, and Postgres will store that value in the GUC variable.
+- `false` means the value is invalid, and Postgres will produce an error message automatically.
+
+```rust,ignore
+#[pg_guc_hook(check)]
+fn my_check_hook(newval: i32) -> bool { newval > 0 }
+```
+
+To apply your own error message for an invalid value, return a `Result<(), GucCheckError>`.
+- `Ok` means the value is valid.
+- `Err` means the value is invalid, and `pgrx` will pass the contents of `GucCheckError` to Postgres.
+
+```rust,ignore
+#[pg_guc_hook(check)]
+fn my_check_hook(newval: i32) -> Result<(), GucCheckError> {
+    if newval > 0 {
+        Ok(())
+    } else {
+        Err(
+            GucCheckError::new("value cannot be negative")
+            .with_hint("to configure the opposite behavior, set other_param"),
+        )
+    }
+}
+```
+
+A check hook can also accept a second argument that indicates when the parameter is changing.
+Like the examples above, this can return a bool or a Result.
+
+```rust,ignore
+#[pg_guc_hook(check)]
+fn my_check_hook(newval: i32, source: pg_sys::GucSource::Type) -> bool { true }
+```
+*/
+#[proc_macro_attribute]
+pub fn pg_guc_hook(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let hook_type = parse_macro_input!(attr as syn::Ident);
+    let mut func = parse_macro_input!(item as syn::ItemFn);
+
+    // Rename the original function and use its name.
+    let original_ident = func.sig.ident.clone();
+    let inner_ident = format_ident!("{}_INNER", original_ident);
+    func.sig.ident = inner_ident.clone();
+
+    // Remove the original visibility and use it.
+    let vis = &func.vis;
+    let mut inner_func = func.clone();
+    inner_func.vis = syn::Visibility::Inherited;
+
+    let wrapper = match hook_type.to_string().as_str() {
+        "show" => {
+            quote! {
+                #[::pgrx::pg_guard]
+                #vis unsafe extern "C-unwind" fn #original_ident() -> *const ::core::ffi::c_char {
+                    #[inline(always)]
+                    #inner_func
+
+                    let show = #inner_ident();
+                    ::pgrx::pg_sys::AsPgCStr::as_pg_cstr(&show)
+                }
+            }
+        }
+        "check" => {
+            let invoke_inner = match func.sig.inputs.len() {
+                1 => quote! { #inner_ident(value) },
+                2 => quote! { #inner_ident(value, source) },
+                _ => {
+                    return syn::Error::new(
+                        func.sig.span(),
+                        "check hook must have one or two arguments",
+                    )
+                    .into_compile_error()
+                    .into();
+                }
+            };
+
+            let arg_type = match func.sig.inputs.first() {
+                Some(syn::FnArg::Typed(pat_type)) => &pat_type.ty,
+                _ => {
+                    return syn::Error::new(
+                        func.sig.span(),
+                        "check hook first argument must implement GucValue",
+                    )
+                    .into_compile_error()
+                    .into();
+                }
+            };
+
+            // The original function may return bool or Result. Pass bool through directly and apply
+            // any details present in GucCheckError.
+            let invoke_to_bool = if let syn::ReturnType::Type(_, return_type) = &func.sig.output
+                && let syn::Type::Path(type_path) = &**return_type
+                && type_path.path.segments.last().map_or(false, |seg| seg.ident == "bool")
+            {
+                quote! { #invoke_inner }
+            } else {
+                quote! {
+                    match #invoke_inner {
+                        Ok(()) => true,
+                        Err(err) => {
+                            unsafe { ::pgrx::guc::GucCheckError::apply(err) };
+                            false
+                        }
+                    }
+                }
+            };
+
+            quote! {
+                #[::pgrx::pg_guard]
+                #vis unsafe extern "C-unwind" fn #original_ident(
+                    newval: *mut <#arg_type as ::pgrx::guc::GucValue>::Raw,
+                    extra: *mut *mut ::core::ffi::c_void,
+                    source: ::pgrx::pg_sys::GucSource::Type,
+                ) -> bool {
+                    #[inline(always)]
+                    #inner_func
+
+                    debug_assert!(!newval.is_null());
+                    let value = unsafe { <#arg_type as ::pgrx::guc::GucValue>::from_raw(*newval) };
+                    #invoke_to_bool
+                }
+            }
+        }
+        "assign" => {
+            let arg_type = match func.sig.inputs.first() {
+                Some(syn::FnArg::Typed(pat_type)) => &pat_type.ty,
+                _ => {
+                    return syn::Error::new(
+                        func.sig.span(),
+                        "assign hook first argument must implement GucValue",
+                    )
+                    .into_compile_error()
+                    .into();
+                }
+            };
+
+            quote! {
+                #[::pgrx::pg_guard]
+                #vis unsafe extern "C-unwind" fn #original_ident(
+                    newval: <#arg_type as ::pgrx::guc::GucValue>::RawConst,
+                    extra: *mut ::core::ffi::c_void,
+                ) {
+                    #[inline(always)]
+                    #inner_func
+
+                    let value = unsafe { <#arg_type as ::pgrx::guc::GucValue>::from_raw_const(newval) };
+                    #inner_ident(value);
+                }
+            }
+        }
+        _ => {
+            return syn::Error::new(
+                hook_type.span(),
+                "Unknown GUC hook type. Expected 'show', 'check', or 'assign'",
+            )
+            .into_compile_error()
+            .into();
+        }
+    };
+
+    wrapper.into()
+}
+
+/**
 Create a [PostgreSQL trigger function](https://www.postgresql.org/docs/current/plpgsql-trigger.html)
 
 Review the `pgrx::trigger_support::PgTrigger` documentation for use.
@@ -1402,9 +1766,9 @@ Review the `pgrx::trigger_support::PgTrigger` documentation for use.
 pub fn pg_trigger(attrs: TokenStream, input: TokenStream) -> TokenStream {
     fn wrapped(attrs: TokenStream, input: TokenStream) -> Result<TokenStream, syn::Error> {
         use pgrx_sql_entity_graph::{PgTrigger, PgTriggerAttribute};
+        use syn::Token;
         use syn::parse::Parser;
         use syn::punctuated::Punctuated;
-        use syn::Token;
 
         let attributes =
             Punctuated::<PgTriggerAttribute, Token![,]>::parse_terminated.parse(attrs)?;
@@ -1416,4 +1780,82 @@ pub fn pg_trigger(attrs: TokenStream, input: TokenStream) -> TokenStream {
     }
 
     wrapped(attrs, input).unwrap_or_else(|e| e.into_compile_error().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn control_files_skip_hidden_names_and_non_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("pgrx-macros-control-files-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("ext.control"), "").unwrap();
+        std::fs::write(dir.join(".ext.control"), "").unwrap();
+        // An Emacs lock file, a link to a file that does not exist
+        symlink("user@host.1234:5678", dir.join(".#ext.control")).unwrap();
+        symlink("ext.control", dir.join("linked.control")).unwrap();
+        symlink("missing.control", dir.join("dangling.control")).unwrap();
+        std::fs::create_dir(dir.join("directory.control")).unwrap();
+
+        let mut found = control_files(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        found.sort();
+        assert_eq!(found, [dir.join("ext.control"), dir.join("linked.control")]);
+    }
+
+    #[test]
+    fn short_name_unchanged() {
+        let mut ident = syn::Ident::new("test_foo", proc_macro2::Span::call_site());
+        let original = ident.to_string();
+        maybe_shorten_pg_test_ident(&mut ident);
+        assert_eq!(ident.to_string(), original);
+    }
+
+    #[test]
+    fn exactly_63_chars_unchanged() {
+        let name = "a".repeat(63);
+        let mut ident = syn::Ident::new(&name, proc_macro2::Span::call_site());
+        maybe_shorten_pg_test_ident(&mut ident);
+        assert_eq!(ident.to_string(), name);
+    }
+
+    #[test]
+    fn exactly_64_chars_is_shortened() {
+        let name = "a".repeat(64);
+        let mut ident = syn::Ident::new(&name, proc_macro2::Span::call_site());
+        maybe_shorten_pg_test_ident(&mut ident);
+        let result = ident.to_string();
+        assert!(result.len() <= 63, "shortened name is {len} chars: {result}", len = result.len());
+        assert!(result.starts_with('t'), "shortened name should start with 't': {result}");
+    }
+
+    #[test]
+    fn very_long_name_fits_in_63() {
+        let name = "test_that_something_really_important_works_correctly_when_given_a_very_long_input_name";
+        assert!(name.len() > 63);
+        let mut ident = syn::Ident::new(name, proc_macro2::Span::call_site());
+        maybe_shorten_pg_test_ident(&mut ident);
+        let result = ident.to_string();
+        assert_eq!(result.len(), 63, "shortened name should be exactly 63 chars: {result}");
+    }
+
+    #[test]
+    fn different_long_names_get_different_shortened_names() {
+        let name_a = format!("{}{}", "a".repeat(60), "xxxx");
+        let name_b = format!("{}{}", "a".repeat(60), "yyyy");
+        let mut id_a = syn::Ident::new(&name_a, proc_macro2::Span::call_site());
+        let mut id_b = syn::Ident::new(&name_b, proc_macro2::Span::call_site());
+        maybe_shorten_pg_test_ident(&mut id_a);
+        maybe_shorten_pg_test_ident(&mut id_b);
+        assert_ne!(
+            id_a.to_string(),
+            id_b.to_string(),
+            "names differing only in the tail should still get different shortened forms"
+        );
+    }
 }

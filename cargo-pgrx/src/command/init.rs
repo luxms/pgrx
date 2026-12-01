@@ -7,16 +7,14 @@
 //LICENSE All rights reserved.
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+use crate::CommandExecute;
 use crate::command::stop::stop_postgres;
 use crate::command::version::pgrx_default;
-use crate::CommandExecute;
-use bzip2::bufread::BzDecoder;
-use eyre::{eyre, WrapErr};
+use eyre::{WrapErr, eyre};
 use owo_colors::OwoColorize;
 use pgrx_pg_config::{
-    get_c_locale_flags, ConfigEntry, ConfigToml, PgConfig, PgConfigSelector, Pgrx, PgrxHomeError,
+    ConfigEntry, ConfigToml, PgConfig, PgConfigSelector, Pgrx, PgrxHomeError, get_c_locale_flags,
 };
-use tar::Archive;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -46,12 +44,6 @@ static PROCESS_ENV_DENYLIST: &[&str] = &[
 #[derive(clap::Args, Debug)]
 #[clap(author)]
 pub(crate) struct Init {
-    /// If installed locally, the path to PG13's `pgconfig` tool, or `download` to have pgrx download/compile/install it
-    #[clap(env = "PG13_PG_CONFIG", long)]
-    pg13: Option<String>,
-    /// If installed locally, the path to PG14's `pgconfig` tool, or `download` to have pgrx download/compile/install it
-    #[clap(env = "PG14_PG_CONFIG", long)]
-    pg14: Option<String>,
     /// If installed locally, the path to PG15's `pgconfig` tool, or `download` to have pgrx download/compile/install it
     #[clap(env = "PG15_PG_CONFIG", long)]
     pg15: Option<String>,
@@ -64,6 +56,9 @@ pub(crate) struct Init {
     /// If installed locally, the path to PG18's `pgconfig` tool, or `download` to have pgrx download/compile/install it
     #[clap(env = "PG18_PG_CONFIG", long)]
     pg18: Option<String>,
+    /// If installed locally, the path to PG19's `pgconfig` tool, or `download` to have pgrx download/compile/install it
+    #[clap(env = "PG19_PG_CONFIG", long)]
+    pg19: Option<String>,
     #[clap(from_global, action = ArgAction::Count)]
     verbose: u8,
     #[clap(long, help = "Base port number")]
@@ -91,33 +86,28 @@ pub(crate) struct Init {
     skip_version_check: bool,
 }
 
+impl Init {
+    /// Resolve the make job count: explicit `--jobs`, else the host's
+    /// available parallelism, else 1. Used to size the jobserver and to
+    /// pass `-jN` to `make` (without `-jN`, GNU make ignores the jobserver
+    /// auth in MAKEFLAGS and stays serial).
+    fn resolved_jobs(&self) -> usize {
+        self.jobs
+            .or_else(|| std::thread::available_parallelism().map(NonZeroUsize::get).ok())
+            .unwrap_or(1)
+    }
+}
+
 impl CommandExecute for Init {
     #[tracing::instrument(level = "error", skip(self))]
     fn execute(self) -> eyre::Result<()> {
         self.jobserver
-            .set(
-                jobslot::Client::new(
-                    self.jobs
-                        .or_else(|| {
-                            std::thread::available_parallelism().map(NonZeroUsize::get).ok()
-                        })
-                        .unwrap_or(1),
-                )
-                .expect("failed to create jobserver"),
-            )
+            .set(jobslot::Client::new(self.resolved_jobs()).expect("failed to create jobserver"))
             .unwrap();
 
         let mut versions = HashMap::new();
         let mut major_versions = HashMap::new();
 
-        if let Some(ref version) = self.pg13 {
-            versions.insert("pg13", version.clone());
-            major_versions.insert("pg13", 13);
-        }
-        if let Some(ref version) = self.pg14 {
-            versions.insert("pg14", version.clone());
-            major_versions.insert("pg14", 14);
-        }
         if let Some(ref version) = self.pg15 {
             versions.insert("pg15", version.clone());
             major_versions.insert("pg15", 15);
@@ -132,6 +122,11 @@ impl CommandExecute for Init {
         }
         if let Some(ref version) = self.pg18 {
             versions.insert("pg18", version.clone());
+            major_versions.insert("pg18", 18);
+        }
+        if let Some(ref version) = self.pg19 {
+            versions.insert("pg19", version.clone());
+            major_versions.insert("pg19", 19);
         }
 
         if versions.is_empty() {
@@ -260,7 +255,7 @@ fn download_postgres(
     pgrx_home: &Path,
     init: &Init,
 ) -> eyre::Result<PgConfig> {
-    use crate::command::build_agent_for_url;
+    use crate::command::{download_with_retries, http_agent};
 
     println!(
         "{} Postgres v{} from {}",
@@ -268,30 +263,59 @@ fn download_postgres(
         pg_config.version()?,
         pg_config.url().expect("no url"),
     );
-    let url = pg_config.url().expect("no url for pg_config").as_str();
-    tracing::debug!(url = %url, "Fetching");
-    let http_client = build_agent_for_url(url)?;
-    let mut http_response = http_client.get(url).call()?;
-    let mut buf = Vec::new();
-    let _count = http_response.body_mut().as_reader().read_to_end(&mut buf)?;
-
-    let status = http_response.status();
-    tracing::trace!(status_code = %status, url = %url, "Fetched");
-    if status != 200 {
-        return Err(eyre!(
-            "Problem downloading {}:\ncode={status}\n{}",
-            pg_config.url().unwrap().to_string().yellow().bold(),
-            String::from_utf8_lossy(&buf),
-        ));
-    }
-
-    let pgdir = untar(&buf, pgrx_home, pg_config, init)?;
+    let url = pg_config.url().expect("no url for pg_config");
+    let http_client = http_agent();
+    let pgdir = {
+        // The archive is deleted with this directory once it is unpacked.
+        let download_dir = tempfile::tempdir_in(pgrx_home)?;
+        let archive = download_dir.path().join(url.rsplit_once('/').map_or(url, |(_, file)| file));
+        download_with_retries(&format!("Postgres v{}", pg_config.version()?), || {
+            download_postgres_archive_once(&http_client, url, &archive)
+        })?;
+        untar(&archive, pgrx_home, pg_config, init)?
+    };
     configure_postgres(pg_config, &pgdir, init)?;
     make_postgres(pg_config, &pgdir, init)?;
     make_install_postgres(pg_config, &pgdir, init) // returns a new PgConfig object
 }
 
-fn untar(bytes: &[u8], pgrxdir: &Path, pg_config: &PgConfig, init: &Init) -> eyre::Result<PathBuf> {
+/// Writes the archive at `url` to `archive`, replacing any earlier attempt's partial file and
+/// streaming it instead of holding it in memory.
+fn download_postgres_archive_once(
+    http_client: &ureq::Agent,
+    url: &str,
+    archive: &Path,
+) -> eyre::Result<()> {
+    tracing::debug!(url = %url, "Fetching");
+    let mut http_response =
+        http_client.get(url).config().http_status_as_error(false).build().call()?;
+    let status = http_response.status();
+    let mut body = http_response.body_mut().as_reader();
+    if status.as_u16() != 200 {
+        let mut buf = Vec::new();
+        let _count = body.read_to_end(&mut buf)?;
+        return Err(download_postgres_status_error(url, status.as_u16(), &buf));
+    }
+
+    let _count = std::io::copy(&mut body, &mut File::create(archive)?)?;
+    tracing::trace!(status_code = %status, url = %url, "Fetched");
+    Ok(())
+}
+
+fn download_postgres_status_error(url: &str, status: u16, body: &[u8]) -> eyre::Report {
+    eyre!(
+        "Problem downloading {}: code={status}\n{}",
+        url.yellow().bold(),
+        String::from_utf8_lossy(body),
+    )
+}
+
+fn untar(
+    archive: &Path,
+    pgrxdir: &Path,
+    pg_config: &PgConfig,
+    init: &Init,
+) -> eyre::Result<PathBuf> {
     let _token = init.jobserver.get().unwrap().acquire().unwrap();
 
     let mut unpackdir = pgrxdir.to_path_buf();
@@ -310,17 +334,7 @@ fn untar(bytes: &[u8], pgrxdir: &Path, pg_config: &PgConfig, init: &Init) -> eyr
         unpackdir.display()
     );
 
-    if bytes.starts_with(b"PK\x03\x04")
-        || bytes.starts_with(b"PK\x05\x06")
-        || bytes.starts_with(b"PK\x07\x08")
-    {
-        // it's a zip download from EDB
-        use std::io::Cursor;
-        zip_extract::extract(Cursor::new(bytes), &unpackdir, false)?;
-    } else {
-        let mut tar_decoder = Archive::new(BzDecoder::new(bytes));
-        tar_decoder.unpack(&unpackdir)?;
-    }
+    unpack_archive(archive, &unpackdir)?;
 
     let mut pgdir = pgrxdir.to_path_buf();
     pgdir.push(&pg_config.version()?);
@@ -357,6 +371,38 @@ fn untar(bytes: &[u8], pgrxdir: &Path, pg_config: &PgConfig, init: &Init) -> eyr
     std::fs::rename(first_level_dir, &pgdir)?;
 
     Ok(pgdir)
+}
+
+/// Unpacks a PostgreSQL source tarball with the system's `tar`, which detects its compression.
+/// The files belong to the user who unpacks them, even when that user is root.
+#[cfg(not(target_os = "windows"))]
+fn unpack_archive(archive: &Path, unpackdir: &Path) -> eyre::Result<()> {
+    let output = std::process::Command::new("tar")
+        .arg("-x")
+        .arg("--no-same-owner")
+        .arg("-f")
+        .arg(archive)
+        .arg("-C")
+        .arg(unpackdir)
+        .stdin(Stdio::null())
+        .output()
+        .wrap_err("could not run `tar`, which must be on PATH to unpack Postgres")?;
+    if !output.status.success() {
+        return Err(eyre!(
+            "`tar` could not unpack {}: {}",
+            archive.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Unpacks the zip archive of PostgreSQL binaries that EDB publishes for Windows, which may not
+/// have a `tar` program.
+#[cfg(target_os = "windows")]
+fn unpack_archive(archive: &Path, unpackdir: &Path) -> eyre::Result<()> {
+    zip::ZipArchive::new(File::open(archive)?)?.extract(unpackdir)?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -511,6 +557,8 @@ fn make_postgres(pg_config: &PgConfig, pgdir: &Path, init: &Init) -> eyre::Resul
     let mut command = std::process::Command::new("make");
 
     command
+        .arg("-j")
+        .arg(init.resolved_jobs().to_string())
         .arg("world-bin")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -555,6 +603,8 @@ fn make_install_postgres(version: &PgConfig, pgdir: &Path, init: &Init) -> eyre:
     let mut command = std::process::Command::new("make");
 
     command
+        .arg("-j")
+        .arg(init.resolved_jobs().to_string())
         .arg("install-world-bin")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -609,7 +659,7 @@ fn validate_pg_config(pg_config: &PgConfig) -> eyre::Result<()> {
     Ok(())
 }
 
-fn write_config(pg_configs: &Vec<PgConfig>, init: &Init) -> eyre::Result<()> {
+fn write_config(pg_configs: &[PgConfig], init: &Init) -> eyre::Result<()> {
     let config_path = Pgrx::config_toml()?;
     let mut config = match std::fs::read_to_string(&config_path) {
         Ok(file) => toml::from_str::<ConfigToml>(&file)?,
@@ -625,7 +675,7 @@ fn write_config(pg_configs: &Vec<PgConfig>, init: &Init) -> eyre::Result<()> {
     config.base_port = init.base_port;
     config.base_testing_port = init.base_testing_port;
     for pg_config in pg_configs {
-        let path = pg_config.path().ok_or(eyre!("no path for pg_config"))?;
+        let path = pg_config.path().ok_or_else(|| eyre!("no path for pg_config"))?;
         let version = if let Some(version) = pg_config.overrided_major_version() {
             version
         } else {
