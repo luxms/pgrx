@@ -58,9 +58,9 @@ pub use node::{NotNodeTag, PgNode};
 pub use port::*;
 
 // PostgreSQL defines these constants as casts to `Oid`, `RelFileNumber`,
-// `TransactionId` or `MultiXactId`, and the generated bindings declare them as
-// `u32`. These explicit items shadow that glob re-export with pgrx's wrapper
-// types. Generated macros still read the `u32` bindings through
+// `TransactionId` or `MultiXactId`. These explicit items shadow the generated
+// integer constants with pgrx's wrapper types. Transaction IDs use the selected
+// headers' width. Generated macros still read the original bindings through
 // `__pgrx_c_bindings`.
 
 /// `InvalidOid` from `postgres_ext.h`.
@@ -79,11 +79,14 @@ pub const FirstNormalTransactionId: TransactionId = TransactionId::FIRST_NORMAL;
 /// `MaxTransactionId` from `access/transam.h`.
 pub const MaxTransactionId: TransactionId = TransactionId::MAX;
 /// `InvalidMultiXactId` from `access/multixact.h`.
-pub const InvalidMultiXactId: MultiXactId = MultiXactId::from_inner(include::InvalidMultiXactId);
+pub const InvalidMultiXactId: MultiXactId =
+    MultiXactId::from_header_constant(include::InvalidMultiXactId as u128);
 /// `FirstMultiXactId` from `access/multixact.h`.
-pub const FirstMultiXactId: MultiXactId = MultiXactId::from_inner(include::FirstMultiXactId);
+pub const FirstMultiXactId: MultiXactId =
+    MultiXactId::from_header_constant(include::FirstMultiXactId as u128);
 /// `MaxMultiXactId` from `access/multixact.h`.
-pub const MaxMultiXactId: MultiXactId = MultiXactId::from_inner(include::MaxMultiXactId);
+pub const MaxMultiXactId: MultiXactId =
+    MultiXactId::from_header_constant(include::MaxMultiXactId as u128);
 
 // For postgres 18+, some functions will reexport when enabling `cshim` feature
 #[allow(ambiguous_glob_reexports)]

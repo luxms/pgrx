@@ -67,6 +67,9 @@ pub(crate) enum Align {
     Short,
     Int,
     Double,
+    /// PostgresPro Enterprise uses MAXALIGN, which need not equal double alignment.
+    #[cfg(feature = "xid8")]
+    Xid,
 }
 
 impl TryFrom<libc::c_char> for Align {
@@ -78,6 +81,8 @@ impl TryFrom<libc::c_char> for Align {
             TYPALIGN_SHORT => Ok(Align::Short),
             TYPALIGN_INT => Ok(Align::Int),
             TYPALIGN_DOUBLE => Ok(Align::Double),
+            #[cfg(feature = "xid8")]
+            pg_sys::TYPALIGN_XID => Ok(Align::Xid),
             _ => Err(()),
         }
     }
@@ -90,6 +95,8 @@ impl Align {
             Align::Short => mem::align_of::<libc::c_short>(),
             Align::Int => mem::align_of::<libc::c_int>(),
             Align::Double => mem::align_of::<libc::c_double>(),
+            #[cfg(feature = "xid8")]
+            Align::Xid => pg_sys::MAXIMUM_ALIGNOF as usize,
         }
     }
 
@@ -99,6 +106,8 @@ impl Align {
             Align::Short => TYPALIGN_SHORT,
             Align::Int => TYPALIGN_INT,
             Align::Double => TYPALIGN_DOUBLE,
+            #[cfg(feature = "xid8")]
+            Align::Xid => pg_sys::TYPALIGN_XID,
         }) as _
     }
 

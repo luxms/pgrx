@@ -27,6 +27,7 @@ mod tests {
     // Test this macro's generated API only when that API exists in the inspected profile.
     pg::__pgrx_c_classify! { @if_available PageSetPrunable {
     /// Check that the generated page macro short-circuits before a backend comparison.
+    #[cfg(not(feature = "xid8"))]
     #[pg_test]
     fn generated_prunable_page_short_circuits_before_the_backend_comparison() {
         for input in [3_u32, u32::MAX] {
@@ -48,16 +49,29 @@ mod tests {
         }
     }
 
-    /// Keep the general form typechecked without executing its guarded backend call.
-    ///
-    /// # Safety
-    /// page points to live aligned page storage with initialized pd_prune_xid and
-    /// exclusive write access. xid is normal. The caller runs in the permitted
-    /// PostgreSQL backend thread and obeys the page's locking and pinning contract.
-    #[allow(dead_code)]
-    unsafe fn set_prunable_in_backend(page: pg::Page, xid: pg::TransactionId) {
-        // SAFETY: the caller establishes page access and backend-call preconditions.
-        unsafe { pg::PageSetPrunable!(page, xid) }
+    /// Enterprise stores prune XIDs outside PageHeaderData and skips double-xmax pages.
+    #[cfg(feature = "xid8")]
+    #[pg_test]
+    fn generated_double_xmax_page_short_circuits_before_pruning() {
+        use pg::__pgrx_c_macros::{CChar, expression::Pointer};
+        for input in [3_u64, 0x1_0000_0003] {
+            let mut storage = MaybeUninit::<pg::PageHeaderData>::uninit();
+            let header = addr_of_mut!(storage).cast::<pg::PageHeaderData>();
+            let page = Pointer::<CChar>::new(header.cast());
+            let xid = pg::TransactionId::from_inner(input);
+            let special = u16::try_from(pg::BLCKSZ).unwrap();
+            // SAFETY: header points to owned, aligned PageHeaderData storage with
+            // exclusive access. Enterprise 15/17 first read only pd_special; BLCKSZ
+            // selects double-xmax format, short-circuiting every other page access
+            // and backend call. The normal xid also satisfies the assertion.
+            // No reference or value of the partially initialized record is formed.
+            unsafe {
+                addr_of_mut!((*header).pd_special).write(special);
+                assert!(pg::HeapPageIsDoubleXmax!(page));
+                pg::PageSetPrunable!(page, xid);
+                assert_eq!(addr_of!((*header).pd_special).read(), special);
+            }
+        }
     }
     } }
 
@@ -227,9 +241,16 @@ mod tests {
         let xid = unsafe { pg::GetTopTransactionId() };
         let () = pg::AssertTransactionIdInAllowableRange!(xid).get();
         let () = pg::AssertTransactionIdInAllowableRange!(pg::FrozenTransactionId).get();
-        let () = pg::AssertCouldGetRelation!().get();
         let () = pg::AssertPendingSyncs_RelationCache!().get();
     }
+
+    pg::__pgrx_c_classify! { @if_available AssertCouldGetRelation {
+    /// Older vendor headers lack this assertion; installations that define it must exercise it.
+    #[pg_test]
+    fn generated_relation_assertion_runs_in_a_backend() {
+        let () = pg::AssertCouldGetRelation!().get();
+    }
+    } }
 
     /// Checks that `intVal` reads an integer node in either build. An assert-enabled
     /// PostgreSQL first checks the node's tag in `castNodeImpl`, which only it defines; a

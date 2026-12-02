@@ -126,8 +126,64 @@ mod tests {
     roundtrip!(rt_point, test_rt_point, pg_sys::Point, pg_sys::Point { x: 1.0, y: 2.0 });
     roundtrip!(rt_string, test_rt_string, String, String::from("string"));
     roundtrip!(rt_oid, test_rt_oid, pg_sys::Oid, pg_sys::Oid::from(BuiltinOid::ANYOID));
-    #[cfg(not(feature = "xid8"))]
     roundtrip!(rt_xid, test_rt_xid, pg_sys::TransactionId, pg_sys::TransactionId::FIRST_NORMAL);
+
+    #[cfg(feature = "xid8")]
+    #[pg_test]
+    fn test_wide_xid_sql_and_storage() -> Result<(), Box<dyn Error>> {
+        // Equal low halves expose truncation even when both Rust conversions agree.
+        let values = [0x1_0000_0003_u64, 0x2_0000_0003, 0x8000_0000_0000_0003];
+        Spi::run("CREATE TEMP TABLE wide_xids (ordinal int, value xid) ON COMMIT DROP")?;
+        for (ordinal, value) in values.into_iter().enumerate() {
+            let xid = pg_sys::TransactionId::from_inner(value);
+            assert_eq!(pgrx::xid_to_64bit(xid), value);
+            assert_eq!(
+                Spi::get_one::<pg_sys::TransactionId>(&format!("SELECT '{value}'::xid"))?,
+                Some(xid)
+            );
+            assert_eq!(
+                Spi::get_one_with_args::<String>("SELECT tests.rt_xid($1)::text", &[xid.into()])?,
+                Some(value.to_string()),
+            );
+            Spi::run_with_args(
+                &format!("INSERT INTO wide_xids VALUES ({ordinal}, $1)"),
+                &[xid.into()],
+            )?;
+        }
+        Spi::run(
+            "CREATE TEMP TABLE wide_xid_arrays ON COMMIT DROP AS SELECT array_agg(value ORDER BY ordinal) AS values FROM wide_xids",
+        )?;
+        for (ordinal, value) in values.into_iter().enumerate() {
+            assert_eq!(
+                Spi::get_one::<pg_sys::TransactionId>(&format!(
+                    "SELECT (values)[{}] FROM wide_xid_arrays",
+                    ordinal + 1
+                ))?,
+                Some(pg_sys::TransactionId::from_inner(value)),
+            );
+        }
+        let array = Spi::get_one::<pgrx::AnyArray>(
+            "SELECT array_prepend(NULL::xid, values) FROM wide_xid_arrays",
+        )?
+        .unwrap();
+        let mut elements = (&array).into_iter();
+        assert!(elements.next().unwrap().is_none());
+        for value in values {
+            assert_eq!(
+                elements.next().unwrap().unwrap().value::<pg_sys::TransactionId>()?,
+                Some(pg_sys::TransactionId::from_inner(value))
+            );
+        }
+        assert!(elements.next().is_none());
+        let xmin =
+            Spi::get_one::<pg_sys::TransactionId>("SELECT xmin FROM wide_xids LIMIT 1")?.unwrap();
+        assert_eq!(
+            Some(pgrx::xid_to_64bit(xmin).to_string()),
+            Spi::get_one::<String>("SELECT pg_current_xact_id()::text")?,
+        );
+        Ok(())
+    }
+
     roundtrip!(rt_i16, test_rt_i16, i16, i16::MAX);
     roundtrip!(rt_f64, test_rt_f64, f64, f64::MAX);
     roundtrip!(

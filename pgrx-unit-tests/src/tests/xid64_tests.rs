@@ -21,7 +21,7 @@ mod tests {
 
     #[pg_test]
     fn test_convert_xid_to_u64() {
-        let xid = xid_to_64bit(32768.into());
+        let xid = xid_to_64bit(32768_u32.into());
         assert_eq!(xid, 32768)
     }
 }

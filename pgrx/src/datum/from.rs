@@ -263,8 +263,7 @@ impl FromDatum for pg_sys::TransactionId {
         if is_null {
             None
         } else {
-            // A Datum read from a tuple holds the xid sign-extended, and one from
-            // TransactionIdGetDatum holds it zero-extended; both keep it in the low 32 bits.
+            // Use the selected headers' conversion, including Enterprise's 64-bit xid.
             // SAFETY: FromDatum's caller provides a valid non-null datum of this PostgreSQL type.
             // Where this conversion is a guarded native call, the guard panics off the
             // backend thread.

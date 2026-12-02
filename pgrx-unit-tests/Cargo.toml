@@ -25,6 +25,7 @@ crate-type = ["cdylib"]
 
 [features]
 xid8 = ["pgrx/xid8", "pgrx-tests/xid8"]
+unsafe-postgres = ["pgrx/unsafe-postgres"]
 default = ["proptest"]
 pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
 pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]

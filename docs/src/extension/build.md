@@ -4,3 +4,4 @@
 ## Guides
 
 - [Cross Compiling](./build/cross-compile.md)
+- [Postgres Pro](./build/postgrespro.md)

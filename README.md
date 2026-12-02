@@ -399,6 +399,9 @@ error[E0080]: evaluation of constant value failed
     |
 ```
 
+For Postgres Pro edition-specific features, setup, and tested versions, see
+[Building for Postgres Pro](docs/src/extension/build/postgrespro.md).
+
 ### "no_thread_check_in_release": Skip the backend thread check in release builds
 
 Postgres may only be called from the backend's own thread.  pgrx remembers the first thread that

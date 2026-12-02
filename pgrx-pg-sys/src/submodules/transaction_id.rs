@@ -29,15 +29,29 @@ pub struct TransactionId(InternalTransactionId);
 
 impl TransactionId {
     /// Invalid transaction identity from the selected PostgreSQL headers.
-    pub const INVALID: Self = Self(crate::include::InvalidTransactionId);
+    pub const INVALID: Self =
+        Self::from_header_constant(crate::include::InvalidTransactionId as u128);
     /// Bootstrap transaction identity from the selected PostgreSQL headers.
-    pub const BOOTSTRAP: Self = Self(crate::include::BootstrapTransactionId);
+    pub const BOOTSTRAP: Self =
+        Self::from_header_constant(crate::include::BootstrapTransactionId as u128);
     /// Frozen transaction identity from the selected PostgreSQL headers.
-    pub const FROZEN: Self = Self(crate::include::FrozenTransactionId);
+    pub const FROZEN: Self =
+        Self::from_header_constant(crate::include::FrozenTransactionId as u128);
     /// First normal transaction identity from the selected PostgreSQL headers.
-    pub const FIRST_NORMAL: Self = Self(crate::include::FirstNormalTransactionId);
+    pub const FIRST_NORMAL: Self =
+        Self::from_header_constant(crate::include::FirstNormalTransactionId as u128);
     /// Maximum transaction identity from the selected PostgreSQL headers.
-    pub const MAX: Self = Self(crate::include::MaxTransactionId);
+    pub const MAX: Self = Self::from_header_constant(crate::include::MaxTransactionId as u128);
+
+    // Bindgen can represent vendor uint64 constants as usize. Check before narrowing
+    // so an out-of-range header constant fails const evaluation instead of truncating.
+    pub(crate) const fn from_header_constant(value: u128) -> Self {
+        assert!(
+            value <= InternalTransactionId::MAX as u128,
+            "transaction ID constant exceeds its ABI width"
+        );
+        Self(value as InternalTransactionId)
+    }
 
     pub const fn from_inner(xid: InternalTransactionId) -> Self {
         Self(xid)
@@ -82,13 +96,12 @@ impl From<TransactionId> for crate::Datum {
     }
 }
 
-/// Convert a C macro result of C type `unsigned int`, which is `TransactionId`'s C type, to a
-/// `TransactionId`.
+/// Convert an `unsigned int` C macro result to a `TransactionId`, widening for 64-bit XIDs.
 ///
 /// Like `CExpression::get_usize`, this goes by the result's C type, so it accepts any
 /// `unsigned int` result, not only one that PostgreSQL declares as `TransactionId`.
 impl From<CExpression<CValue<CUnsignedInt>>> for TransactionId {
-    /// Keep the result's 32 bits, as a C assignment to a `TransactionId` does.
+    /// Preserve all 32 bits, zero-extending when the selected transaction ID is wider.
     fn from(value: CExpression<CValue<CUnsignedInt>>) -> Self {
         TransactionId::from_inner(value.get().into())
     }

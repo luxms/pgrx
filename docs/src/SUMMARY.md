@@ -5,6 +5,7 @@
   - [Hello, `cargo pgrx`!](./extension/cargo-pgrx.md)
   - [Building Extensions with PGRX](./extension/build.md)
     - [Cross Compiling](./extension/build/cross-compile.md)
+    - [Postgres Pro](./extension/build/postgrespro.md)
   - [Writing Extensions with PGRX](./extension/write.md)
   - [Using PostgreSQL C Macros](./extension/c-macros.md)
   - [Testing Extensions with PGRX](./extension/test.md)

@@ -95,9 +95,14 @@ mod tests {
                  (SELECT string_agg('w' || i, ' ') FROM generate_series(1, 2000) i));",
         )
         .unwrap();
-        assert!(sql_bool(
-            "SELECT pg_relation_size(reltoastrelid) > 0 FROM pg_class WHERE oid = 'tsearch_toast'::regclass"
-        ));
+        // Enterprise can keep temporary TOAST pages in buffers without extending the file.
+        // Read the TOAST relation to establish that this test exercises out-of-line data.
+        let toast_table = Spi::get_one::<String>(
+            "SELECT reltoastrelid::regclass::text FROM pg_class WHERE oid = 'tsearch_toast'::regclass",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(sql_bool(&format!("SELECT EXISTS (SELECT 1 FROM {toast_table})")));
         assert!(sql_bool("SELECT tests.tsearch_vector_ref(v) = v FROM tsearch_toast"));
         assert!(sql_bool("SELECT tests.tsearch_vector_buf(v) = v FROM tsearch_toast"));
         assert!(sql_bool(
