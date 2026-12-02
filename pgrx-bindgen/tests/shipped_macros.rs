@@ -924,6 +924,10 @@ fn main() {
     let guard = "generated C macros require their inspected C target profile";
     assert_eq!(errors.iter().filter(|error| *error == guard).count(), 2);
     errors.retain(|error| error != guard);
+    // The integer bridge also preserves its transaction-ID width guard in snapshots.
+    let xid_guard = "xid8 must match the TransactionId width in the selected PostgreSQL headers";
+    assert_eq!(errors.iter().filter(|error| *error == xid_guard).count(), 1);
+    errors.retain(|error| error != xid_guard);
     errors.sort();
     let expected = ["15", "16", "17", "19"]
         .map(|major| format!("the C macro documentation snapshot does not include pg{major}; regenerate it with every supported PostgreSQL version configured"))
