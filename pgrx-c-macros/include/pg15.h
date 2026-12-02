@@ -335,7 +335,14 @@
 #include "optimizer/subselect.h"
 #include "optimizer/tlist.h"
 #include "parser/analyze.h"
+#ifdef PGPRO_VERSION
+/* PostgresPro 15's grammar token conflicts with the geometric PATH typedef. */
+#define PATH PGRX_PARSER_PATH
+#endif
 #include "parser/gramparse.h"
+#ifdef PGPRO_VERSION
+#undef PATH
+#endif
 #include "parser/parse_agg.h"
 #include "parser/parse_clause.h"
 #include "parser/parse_coerce.h"

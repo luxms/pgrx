@@ -3035,7 +3035,7 @@ pub(crate) fn explicit_target(arguments: &[String]) -> Option<&str> {
 /// reports it as an error unless told otherwise, which refuses every PostgreSQL header set.
 pub const MSVC_POINTER_TYPE_WARNING: &str = "-Wno-error=incompatible-pointer-types";
 
-/// Normalize the narrowly supported preprocessor forwarding forms used by packaged PostgreSQL.
+/// Normalize GCC LTO scheduling and the preprocessor forwarding forms used by packaged PostgreSQL.
 /// Raw CL switches on a Windows profile use the reviewed recorded-flag translation. Every forwarded
 /// definition still passes the protected target-fact checks; other preprocessor actions remain
 /// refused rather than silently changing the inspected inputs.
@@ -3052,6 +3052,13 @@ fn normalize_arguments(arguments: &[String]) -> Result<Vec<String>, FrontendErro
             if let Some(value) = arguments.next() {
                 normalized.push(value.clone());
             }
+            continue;
+        }
+        // GCC's auto/jobserver values select link-time worker scheduling, not C semantics.
+        // Clang rejects those spellings, so retain LTO using its full-LTO mode. Operand
+        // handling above keeps filenames and definitions with these spellings unchanged.
+        if matches!(argument.as_str(), "-flto=auto" | "-flto=jobserver") {
+            normalized.push("-flto=full".into());
             continue;
         }
         // GNU-style options keep their Clang meaning; only slash spellings are CL switches here.
@@ -4129,6 +4136,44 @@ mod tests {
             let (_, unsupported) = semantic_options(&[argument.into()], verbose).unwrap();
             assert_eq!(unsupported, [argument], "unreviewed option must stay gated");
         }
+    }
+
+    #[test]
+    fn gcc_lto_scheduling_preserves_option_order_and_operands() {
+        let arguments = [
+            "-fwrapv",
+            "-flto=auto",
+            "-fno-lto",
+            "-flto=jobserver",
+            "-flto=thin",
+            "-I",
+            "-flto=auto",
+            "-include",
+            "-flto=jobserver",
+            "-Xclang",
+            "-flto=auto",
+            "-DVALUE=-flto=auto",
+            "-flto=unknown",
+        ]
+        .map(str::to_owned);
+        let expected = [
+            "-fwrapv",
+            "-flto=full",
+            "-fno-lto",
+            "-flto=full",
+            "-flto=thin",
+            "-I",
+            "-flto=auto",
+            "-include",
+            "-flto=jobserver",
+            "-Xclang",
+            "-flto=auto",
+            "-DVALUE=-flto=auto",
+            "-flto=unknown",
+        ]
+        .map(str::to_owned);
+        assert_eq!(normalize_arguments(&arguments).unwrap(), expected);
+        assert_eq!(normalize_arguments(&expected).unwrap(), expected);
     }
 
     /// Admit reviewed packaging effects while preserving rejection of unknown value, ABI, or
