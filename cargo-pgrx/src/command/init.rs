@@ -132,6 +132,7 @@ impl CommandExecute for Init {
         }
         if let Some(ref version) = self.pg18 {
             versions.insert("pg18", version.clone());
+            major_versions.insert("pg18", 18);
         }
 
         if versions.is_empty() {

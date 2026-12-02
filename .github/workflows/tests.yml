@@ -164,20 +164,9 @@ jobs:
           echo ""
 
       - name: Setup release Postgres apt repo
-        if: matrix.postgres != '18'
         run: |
           sudo apt-get install -y wget gnupg
           sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
-          wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo apt-key add -
-          sudo apt-get update -y -qq --fix-missing
-
-      - name: Setup beta Postgres apt repo
-        if: matrix.postgres == '18'
-        run: |
-          sudo apt-get install -y wget gnupg
-          sudo apt-key adv --keyserver keyserver.ubuntu.com --recv-keys 7FCC7D46ACCC4CF8
-          sudo add-apt-repository "deb https://apt.postgresql.org/pub/repos/apt/ $(lsb_release -s -c)-pgdg-snapshot main $PG_VER"
-          sudo add-apt-repository "deb https://apt.postgresql.org/pub/repos/apt/ $(lsb_release -s -c)-pgdg main $PG_VER"
           wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo apt-key add -
           sudo apt-get update -y -qq --fix-missing
 
@@ -424,7 +413,7 @@ jobs:
 
     strategy:
       matrix:
-        os: [ "macos-13", "macos-14" ] # macos-14 is M1
+        os: [ "macos-15-intel", "macos-15" ] # Intel and Apple Silicon
         # Since Postgres 16 on macOS the dynamic library extension is "dylib" (instead of "so" on older versions),
         # so it's important to test against both versions (with "old" and "new" extensions).
         #
@@ -432,18 +421,41 @@ jobs:
         postgresql: [ 15, 16 ]
 
     steps:
-      - uses: Homebrew/actions/setup-homebrew@master
+      - uses: Homebrew/actions/setup-homebrew@main
+        if: runner.arch == 'ARM64'
 
       # install postgres with homebrew, but do't let homebrew do an update too.  The update
       # process not only takes forever, but it tends to fail when the internet changes
       #       https://github.com/Homebrew/brew/issues/1670#issuecomment-267096602
       - name: brew install postgresql
+        if: runner.arch == 'ARM64'
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install ${FORMULA}
           
           echo "$(brew --prefix ${FORMULA})/bin" >> $GITHUB_PATH
         env:
           FORMULA: postgresql@${{ matrix.postgresql }}
+
+      # Homebrew no longer publishes Intel bottles. Use the official universal binaries.
+      - name: Install Postgres.app on Intel
+        if: runner.arch == 'X64'
+        env:
+          POSTGRES_MAJOR: ${{ matrix.postgresql }}
+        run: |
+          case "$POSTGRES_MAJOR" in
+            15) POSTGRES_SHA=56befeb4b82ddf745ff6cfd46ac9dc101ade7ae67fd5a79c0c564eeb12011b59 ;;
+            16) POSTGRES_SHA=cdd4023c68cd0a21b8de6ac7c6e325097182a44e60ab037531ba5ac713274661 ;;
+          esac
+          POSTGRES_DMG="$RUNNER_TEMP/Postgres.dmg"
+          curl --fail --location --retry 3 --retry-all-errors \
+            "https://github.com/PostgresApp/PostgresApp/releases/download/v2.9.7/Postgres-2.9.7-${POSTGRES_MAJOR}.dmg?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --output "$POSTGRES_DMG"
+          echo "$POSTGRES_SHA  $POSTGRES_DMG" | shasum -a 256 --check
+          mkdir -p "$RUNNER_TEMP/postgres-mount"
+          hdiutil attach "$POSTGRES_DMG" -nobrowse -mountpoint "$RUNNER_TEMP/postgres-mount"
+          sudo ditto "$RUNNER_TEMP/postgres-mount/Postgres.app" /Applications/Postgres.app
+          hdiutil detach "$RUNNER_TEMP/postgres-mount"
+          echo "/Applications/Postgres.app/Contents/Versions/$POSTGRES_MAJOR/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@v4
 
@@ -452,9 +464,14 @@ jobs:
           echo ""
           
           echo "----- Install sccache -----"
-          curl -L https://github.com/mozilla/sccache/releases/download/v0.5.4/sccache-v0.5.4-x86_64-apple-darwin.tar.gz | tar xz
-          mv -f sccache-v0.5.4-x86_64-apple-darwin/sccache /usr/local/bin
-          chmod +x /usr/local/bin/sccache
+          SCCACHE_ARCH=$(uname -m)
+          if [ "$SCCACHE_ARCH" = arm64 ]; then SCCACHE_ARCH=aarch64; fi
+          SCCACHE_ARCHIVE="sccache-v0.5.4-${SCCACHE_ARCH}-apple-darwin"
+          curl --fail --location "https://github.com/mozilla/sccache/releases/download/v0.5.4/${SCCACHE_ARCHIVE}.tar.gz" | tar xz
+          mkdir -p "$HOME/.local/bin"
+          mv "${SCCACHE_ARCHIVE}/sccache" "$HOME/.local/bin/sccache"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
           mkdir -p $SCCACHE_DIR
           sccache --version
           
@@ -539,7 +556,8 @@ jobs:
           Write-Output ""
 
           echo "----- Install sccache -----"
-          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v0.5.4/sccache-v0.5.4-x86_64-pc-windows-msvc.tar.gz" -OutFile "sccache.tar.gz"
+          curl.exe --fail --location --retry 3 --retry-all-errors "https://github.com/mozilla/sccache/releases/download/v0.5.4/sccache-v0.5.4-x86_64-pc-windows-msvc.tar.gz?run=$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --output sccache.tar.gz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           tar -xzvf sccache.tar.gz
           Move-Item -Force "sccache-v0.5.4-x86_64-pc-windows-msvc\sccache.exe" -Destination "C:\Windows\System32"
           New-Item -ItemType Directory -Force -Path $env:SCCACHE_DIR | Out-Null

@@ -5,14 +5,14 @@ error[E0521]: borrowed data escapes outside of function
   |   ------------
   |   |
   |   lifetime `'fcx` defined here
-  |   in this procedural macro expansion
+  |   in this attribute macro expansion
 4 |   fn split(input: &'static str, pattern: &str) -> Vec<&'static str> {
   |  ___________________________________________________________________^
 5 | |     input.split_terminator(pattern).collect()
 6 | | }
   | | ^
   | | |
-  | | `fcinfo` is a reference that is only valid in the function body
+  | | `fcinfo` is only valid in the function body
   | |_`fcinfo` escapes the function body here
   |   argument requires that `'fcx` must outlive `'static`
   |

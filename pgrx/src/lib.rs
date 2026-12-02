@@ -173,12 +173,7 @@ const _: () = {
 
 /// A macro for marking a library compatible with [`pgrx`][crate].
 ///
-/// <div class="example-wrap" style="display:inline-block">
-/// <pre class="ignore" style="white-space:normal;font:inherit;">
-///
 /// **Note**: Every [`pgrx`][crate] extension **must** have this macro called at top level (usually `src/lib.rs`) to be valid. You can use `pg_module_magic!()`, `pg_module_magic!(name, version)` or `pg_module_magic!(name = c"custom_name", version = c"1.0.0")`
-///
-/// </pre></div>
 ///
 /// This calls [`pg_magic_func!()`](pg_magic_func).
 #[macro_export]
@@ -198,13 +193,8 @@ macro_rules! pg_module_magic {
 
 /// Create the `Pg_magic_func` required by PGRX in extensions.
 ///
-/// <div class="example-wrap" style="display:inline-block">
-/// <pre class="ignore" style="white-space:normal;font:inherit;">
-///
 /// **Note**: Generally [`pg_module_magic`] is preferred, and results in this macro being called.
 /// This macro should only be directly called in advanced use cases.
-///
-/// </pre></div>
 ///
 /// Creates a “magic block” that describes the capabilities of the extension to
 /// Postgres at runtime. From the [Dynamic Loading] section of the upstream documentation:

@@ -1,5 +1,5 @@
 /*! Ported array macros and functions.
-*/
+ */
 #![allow(non_snake_case)]
 use crate::pg_sys;
 use core::{mem, ptr};

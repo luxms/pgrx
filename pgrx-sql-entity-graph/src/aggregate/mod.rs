@@ -78,7 +78,7 @@ const ARG_NAMES: [&str; 32] = [
 ];
 
 /** A parsed `#[pg_aggregate]` item.
-*/
+ */
 #[derive(Debug, Clone)]
 pub struct PgAggregate {
     item_impl: ItemImpl,

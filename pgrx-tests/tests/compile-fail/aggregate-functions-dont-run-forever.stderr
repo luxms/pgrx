@@ -4,7 +4,7 @@ error[E0521]: borrowed data escapes outside of function
 11 | #[pg_aggregate]
    | ^^^^^^^^^^^^^^^
    | |
-   | `fcinfo` is a reference that is only valid in the function body
+   | `fcinfo` is only valid in the function body
    | `fcinfo` escapes the function body here
    | lifetime `'fcx` defined here
    | argument requires that `'fcx` must outlive `'static`
@@ -17,7 +17,7 @@ error[E0521]: borrowed data escapes outside of function
 49 | #[pg_aggregate]
    | ^^^^^^^^^^^^^^^
    | |
-   | `fcinfo` is a reference that is only valid in the function body
+   | `fcinfo` is only valid in the function body
    | `fcinfo` escapes the function body here
    | lifetime `'fcx` defined here
    | argument requires that `'fcx` must outlive `'static`
@@ -30,7 +30,7 @@ error[E0521]: borrowed data escapes outside of function
 72 | #[pg_aggregate]
    | ^^^^^^^^^^^^^^^
    | |
-   | `fcinfo` is a reference that is only valid in the function body
+   | `fcinfo` is only valid in the function body
    | `fcinfo` escapes the function body here
    | lifetime `'fcx` defined here
    | argument requires that `'fcx` must outlive `'static`
@@ -43,7 +43,7 @@ error[E0521]: borrowed data escapes outside of function
 119 | #[pg_aggregate]
     | ^^^^^^^^^^^^^^^
     | |
-    | `fcinfo` is a reference that is only valid in the function body
+    | `fcinfo` is only valid in the function body
     | `fcinfo` escapes the function body here
     | lifetime `'fcx` defined here
     | argument requires that `'fcx` must outlive `'static`
@@ -56,7 +56,7 @@ error[E0521]: borrowed data escapes outside of function
 151 | #[pg_aggregate]
     | ^^^^^^^^^^^^^^^
     | |
-    | `fcinfo` is a reference that is only valid in the function body
+    | `fcinfo` is only valid in the function body
     | `fcinfo` escapes the function body here
     | lifetime `'fcx` defined here
     | argument requires that `'fcx` must outlive `'static`
