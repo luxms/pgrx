@@ -73,6 +73,8 @@ confidence-threshold = 0.99999 # we got five nines!
 # Allow 1 or more licenses on a per-crate basis.
 exceptions = [
     { allow = ["LicenseRef-Ring"], name = "ring", version = "*" },
+    # CCADB certificate data used by the CLI's HTTPS client, with its license in the crate.
+    { allow = ["CDLA-Permissive-2.0"], name = "webpki-roots", version = "=1.0.11" },
 ]
 
 # Some crates don't have (easily) machine readable licensing information

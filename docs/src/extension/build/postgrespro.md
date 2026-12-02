@@ -11,7 +11,6 @@ interchangeable with one built for the target installation.
 | --- | --- | --- |
 | Standard | `pg15` or `pg17`, `unsafe-postgres` | 15.12.1 on Astra Linux 1.7; 17.4.1 on RED OS 7.3.6 |
 | Enterprise | `pg15` or `pg17`, `xid8` | 15.7.2 on Astra Linux 1.7; 17.11.2 on RED OS 7.3.6 |
-| Standard / Enterprise 16 | `pg16` with the edition's feature above | Unverified: no vendor installation or development package available |
 
 These results cover the `pgrx-unit-tests` backend suite, including `cshim` with
 `proptest`. Enterprise also passed the full suite in clusters initialized with
@@ -19,6 +18,7 @@ transaction IDs above 2^32. These checks do not establish
 compatibility with every vendor patch release, architecture, or extension.
 The corresponding major-version feature is necessary but is not itself evidence
 of Postgres Pro compatibility.
+Postgres Pro 16 is outside this fork's current qualification scope.
 
 Standard uses 32-bit `TransactionId`. Enterprise uses 64-bit `TransactionId` and
 `MultiXactId`, different tuple/page layouts, and its own XID alignment code.
