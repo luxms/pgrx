@@ -132,13 +132,18 @@ impl<T: Enlist> List<'_, T> {
     }
 }
 
-impl<T> List<'_, T> {
+impl<'cx, T> List<'cx, T> {
     #[inline]
     pub fn len(&self) -> usize {
         match self {
             List::Nil => 0,
             List::Cons(head) => head.len(),
         }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, List::Nil)
     }
 
     #[inline]
@@ -202,7 +207,14 @@ impl<T: Enlist> ListHead<'_, T> {
         list: NonNull<pg_sys::List>,
         _memcx: &'cx MemCx<'_>,
     ) -> Option<ListHead<'cx, T>> {
-        (T::LIST_TAG == (*list.as_ptr()).type_).then_some(ListHead { list, _type: PhantomData })
+        // SAFETY: the caller establishes that this non-null pointer's node tag is initialized and live.
+        (T::LIST_TAG
+            == unsafe {
+                pg_sys::__pgrx_c_macros::expression_result::return_value::<pg_sys::NodeTag, _>(
+                    pg_sys::nodeTag!(list.as_ptr()).into_value(),
+                )
+            })
+        .then_some(ListHead { list, _type: PhantomData })
     }
 }
 
@@ -210,5 +222,42 @@ impl<T> ListHead<'_, T> {
     #[inline]
     pub fn len(&self) -> usize {
         unsafe { (*self.list.as_ptr()).length as usize }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_nil_is_default() {
+        let list: List<'_, *mut core::ffi::c_void> = List::default();
+        assert!(matches!(list, List::Nil));
+    }
+
+    #[test]
+    fn list_nil_is_empty() {
+        let list: List<'_, *mut core::ffi::c_void> = List::Nil;
+        assert!(list.is_empty());
+        assert_eq!(list.len(), 0);
+        assert_eq!(list.capacity(), 0);
+    }
+
+    #[test]
+    fn list_nil_as_ptr_is_null() {
+        let list: List<'_, *mut core::ffi::c_void> = List::Nil;
+        assert!(list.as_ptr().is_null());
+    }
+
+    #[test]
+    fn list_nil_into_ptr_is_null() {
+        let mut list: List<'_, *mut core::ffi::c_void> = List::Nil;
+        assert!(list.as_mut_ptr().is_null());
+        assert!(list.into_ptr().is_null());
     }
 }

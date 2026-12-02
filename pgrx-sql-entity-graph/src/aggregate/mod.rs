@@ -27,14 +27,13 @@ use syn::PathArguments;
 use crate::enrich::CodeEnrichment;
 use crate::enrich::ToEntityGraphTokens;
 use crate::enrich::ToRustCodeTokens;
-use convert_case::{Case, Casing};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    parse_quote, Expr, ImplItemConst, ImplItemFn, ImplItemType, ItemFn, ItemImpl, Path, Type,
+    Expr, ImplItemConst, ImplItemFn, ImplItemType, ItemFn, ItemImpl, Path, Type, parse_quote,
 };
 
 use crate::ToSqlConfig;
@@ -78,7 +77,7 @@ const ARG_NAMES: [&str; 32] = [
 ];
 
 /** A parsed `#[pg_aggregate]` item.
- */
+*/
 #[derive(Debug, Clone)]
 pub struct PgAggregate {
     item_impl: ItemImpl,
@@ -158,20 +157,18 @@ fn extract_generic_from_trait(item_impl: &ItemImpl) -> Result<&Type, syn::Error>
 }
 
 fn get_generic_type_name(ty: &syn::Type) -> Result<String, syn::Error> {
-    if let Type::Path(type_path) = ty {
-        if let Some(ident) = type_path.path.segments.last().map(|s| &s.ident) {
-            let ident = ident.to_string();
+    if let Type::Path(type_path) = ty
+        && let Some(ident) = type_path.path.segments.last().map(|s| &s.ident)
+    {
+        let ident = ident.to_string();
 
-            match ident.as_str() {
-                "!" => Ok("never".to_string()),
-                "()" => Ok("unit".to_string()),
-                _ => Ok(ident),
-            }
-        } else {
-            Err(syn::Error::new_spanned(ty, "Generic type path is empty or malformed."))
+        match ident.as_str() {
+            "!" => Ok("never".to_string()),
+            "()" => Ok("unit".to_string()),
+            _ => Ok(ident),
         }
     } else {
-        Err(syn::Error::new_spanned(ty, "Expected a path type for the generic argument."))
+        Err(syn::Error::new_spanned(ty, "Generic type path is empty or malformed."))
     }
 }
 
@@ -190,8 +187,7 @@ impl PgAggregate {
         let generic_type = extract_generic_from_trait(&item_impl)?.clone();
         let generic_type_name = get_generic_type_name(&generic_type)?;
 
-        let snake_case_target_ident =
-            format!("{target_ident}_{generic_type_name}").to_case(Case::Snake);
+        let snake_case_target_ident = snake_case(&format!("{target_ident}_{generic_type_name}"));
         let snake_case_target_ident = Ident::new(&snake_case_target_ident, target_ident.span());
         crate::ident_is_acceptable_to_postgres(&snake_case_target_ident)?;
 
@@ -451,15 +447,20 @@ impl PgAggregate {
         let fn_deserial_name = if let Some(found) = fn_deserial {
             let fn_name =
                 Ident::new(&format!("{snake_case_target_ident}_deserial"), found.sig.ident.span());
-            let pg_extern_attr = pg_extern_attr(found);
+            // PostgreSQL requires `(bytea, internal)` and always passes a NULL pointer as the
+            // `internal` argument, so the trait method never sees it. `Internal` is nullable, which
+            // stops `#[pg_extern]` from inferring STRICT from `buf`. A NULL `bytea` holds no state,
+            // so PostgreSQL should skip this call and the combine step instead of passing it in.
+            let mut pg_extern_args = pg_extern_args(found).unwrap_or_default();
+            pg_extern_args.push(super::pg_extern::Attribute::Strict);
             pg_externs.push(parse_quote! {
                 #[allow(non_snake_case, clippy::too_many_arguments)]
-                #pg_extern_attr
-                fn #fn_name(this: #type_state_without_self, buf: Vec<u8>, internal: ::pgrx::pgbox::PgBox<#type_state_without_self>, fcinfo: ::pgrx::pg_sys::FunctionCallInfo) -> ::pgrx::pgbox::PgBox<#type_state_without_self> {
+                #[::pgrx::pg_extern(#pg_extern_args)]
+                fn #fn_name(buf: Vec<u8>, _internal: ::pgrx::datum::Internal, fcinfo: ::pgrx::pg_sys::FunctionCallInfo) -> #type_state_without_self {
                     unsafe {
                         <#target_path as ::pgrx::aggregate::Aggregate::<#generic_type>>::in_memory_context(
                             fcinfo,
-                            move |_context| <#target_path as ::pgrx::aggregate::Aggregate::<#generic_type>>::deserial(this, buf, internal, fcinfo)
+                            move |_context| <#target_path as ::pgrx::aggregate::Aggregate::<#generic_type>>::deserial(buf, fcinfo)
                         )
                     }
                 }
@@ -467,7 +468,7 @@ impl PgAggregate {
             Some(fn_name)
         } else {
             item_impl.items.push(parse_quote! {
-                fn deserial(current: #type_state_without_self, _buf: Vec<u8>, _internal: ::pgrx::pgbox::PgBox<#type_state_without_self>, _fcinfo: ::pgrx::pg_sys::FunctionCallInfo) -> ::pgrx::pgbox::PgBox<#type_state_without_self> {
+                fn deserial(_buf: Vec<u8>, _fcinfo: ::pgrx::pg_sys::FunctionCallInfo) -> #type_state_without_self {
                     unimplemented!("Call to deserial on an aggregate which does not support it.")
                 }
             });
@@ -633,9 +634,19 @@ impl PgAggregate {
                 match &value.expr {
                     syn::Expr::Lit(expr_lit) => match &expr_lit.lit {
                         syn::Lit::Bool(lit) => lit.value,
-                        _ => return Err(syn::Error::new(value.span(), "`#[pg_aggregate]` required the `HYPOTHETICAL` value to be a literal boolean.")),
+                        _ => {
+                            return Err(syn::Error::new(
+                                value.span(),
+                                "`#[pg_aggregate]` required the `HYPOTHETICAL` value to be a literal boolean.",
+                            ));
+                        }
                     },
-                    _ => return Err(syn::Error::new(value.span(), "`#[pg_aggregate]` required the `HYPOTHETICAL` value to be a literal boolean.")),
+                    _ => {
+                        return Err(syn::Error::new(
+                            value.span(),
+                            "`#[pg_aggregate]` required the `HYPOTHETICAL` value to be a literal boolean.",
+                        ));
+                    }
                 }
             } else {
                 false
@@ -649,72 +660,341 @@ impl ToEntityGraphTokens for PgAggregate {
     fn to_entity_graph_tokens(&self) -> TokenStream2 {
         let target_ident = &self.target_ident;
         let sql_graph_entity_fn_name = syn::Ident::new(
-            &format!("__pgrx_internals_aggregate_{}", self.snake_case_target_ident),
+            &format!("__pgrx_schema_aggregate_{}", self.snake_case_target_ident),
             target_ident.span(),
         );
 
         let name = &self.name;
-        let type_args_iter = &self.type_args.entity_tokens();
-        let type_order_by_args_iter = self.type_ordered_set_args.iter().map(|x| x.entity_tokens());
-
-        let type_moving_state_entity_tokens =
-            self.type_moving_state.clone().map(|v| v.entity_tokens());
-        let type_moving_state_entity_tokens_iter = type_moving_state_entity_tokens.iter();
-        let type_stype = self.type_stype.entity_tokens();
         let const_ordered_set = self.const_ordered_set;
-        let const_parallel_iter = self.const_parallel.iter();
-        let const_finalize_modify_iter = self.const_finalize_modify.iter();
-        let const_moving_finalize_modify_iter = self.const_moving_finalize_modify.iter();
-        let const_initial_condition_iter = self.const_initial_condition.iter();
-        let const_sort_operator_iter = self.const_sort_operator.iter();
-        let const_moving_intial_condition_iter = self.const_moving_intial_condition.iter();
         let hypothetical = self.hypothetical;
         let fn_state = &self.fn_state;
-        let fn_finalize_iter = self.fn_finalize.iter();
-        let fn_combine_iter = self.fn_combine.iter();
-        let fn_serial_iter = self.fn_serial.iter();
-        let fn_deserial_iter = self.fn_deserial.iter();
-        let fn_moving_state_iter = self.fn_moving_state.iter();
-        let fn_moving_state_inverse_iter = self.fn_moving_state_inverse.iter();
-        let fn_moving_finalize_iter = self.fn_moving_finalize.iter();
         let to_sql_config = &self.to_sql_config;
+        let to_sql_config_len = to_sql_config.section_len_tokens();
+        let type_args_len = self.type_args.section_len_tokens();
+        let direct_args_len = self
+            .type_ordered_set_args
+            .as_ref()
+            .map(|value| {
+                let inner = value.section_len_tokens();
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len() + (#inner)
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let stype_len = self.type_stype.section_len_tokens();
+        let moving_state_len = self
+            .type_moving_state
+            .as_ref()
+            .map(|value| {
+                let inner = value.section_len_tokens();
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len() + (#inner)
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let finalfunc_len = self
+            .fn_finalize
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(stringify!(#value))
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let combinefunc_len = self
+            .fn_combine
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(stringify!(#value))
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let serialfunc_len = self
+            .fn_serial
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(stringify!(#value))
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let deserialfunc_len = self
+            .fn_deserial
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(stringify!(#value))
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let initcond_len = self
+            .const_initial_condition
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(#value)
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let msfunc_len = self
+            .fn_moving_state
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(stringify!(#value))
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let minvfunc_len = self
+            .fn_moving_state_inverse
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(stringify!(#value))
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let mfinalfunc_len = self
+            .fn_moving_finalize
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(stringify!(#value))
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let minitcond_len = self
+            .const_moving_intial_condition
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(#value)
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let sortop_len = self
+            .const_sort_operator
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + ::pgrx::pgrx_sql_entity_graph::section::str_len(#value)
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let finalize_modify_len = self
+            .const_finalize_modify
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + match #value {
+                            Some(_) => ::pgrx::pgrx_sql_entity_graph::section::u8_len(),
+                            None => 0,
+                        }
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let moving_finalize_modify_len = self
+            .const_moving_finalize_modify
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + match #value {
+                            Some(_) => ::pgrx::pgrx_sql_entity_graph::section::u8_len(),
+                            None => 0,
+                        }
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let parallel_len = self
+            .const_parallel
+            .as_ref()
+            .map(|value| {
+                quote! {
+                    ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                        + match #value {
+                            Some(_) => ::pgrx::pgrx_sql_entity_graph::section::u8_len(),
+                            None => 0,
+                        }
+                }
+            })
+            .unwrap_or_else(|| quote! { ::pgrx::pgrx_sql_entity_graph::section::bool_len() });
+        let payload_len = quote! {
+            ::pgrx::pgrx_sql_entity_graph::section::u8_len()
+                + ::pgrx::pgrx_sql_entity_graph::section::str_len(concat!(module_path!(), "::", stringify!(#target_ident)))
+                + ::pgrx::pgrx_sql_entity_graph::section::str_len(module_path!())
+                + ::pgrx::pgrx_sql_entity_graph::section::str_len(file!())
+                + ::pgrx::pgrx_sql_entity_graph::section::u32_len()
+                + ::pgrx::pgrx_sql_entity_graph::section::str_len(#name)
+                + ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                + (#type_args_len)
+                + (#direct_args_len)
+                + (#stype_len)
+                + ::pgrx::pgrx_sql_entity_graph::section::str_len(stringify!(#fn_state))
+                + (#finalfunc_len)
+                + (#finalize_modify_len)
+                + (#combinefunc_len)
+                + (#serialfunc_len)
+                + (#deserialfunc_len)
+                + (#initcond_len)
+                + (#msfunc_len)
+                + (#minvfunc_len)
+                + (#moving_state_len)
+                + (#mfinalfunc_len)
+                + (#moving_finalize_modify_len)
+                + (#minitcond_len)
+                + (#sortop_len)
+                + (#parallel_len)
+                + ::pgrx::pgrx_sql_entity_graph::section::bool_len()
+                + (#to_sql_config_len)
+        };
+        let total_len = quote! {
+            ::pgrx::pgrx_sql_entity_graph::section::u32_len() + (#payload_len)
+        };
+
+        let direct_args_writer = self
+            .type_ordered_set_args
+            .as_ref()
+            .map(|value| value.section_writer_tokens(quote! { writer.bool(true) }))
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let moving_state_writer = self
+            .type_moving_state
+            .as_ref()
+            .map(|value| value.section_writer_tokens(quote! { writer.bool(true) }))
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let finalfunc_writer = self
+            .fn_finalize
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(stringify!(#value)) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let combinefunc_writer = self
+            .fn_combine
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(stringify!(#value)) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let serialfunc_writer = self
+            .fn_serial
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(stringify!(#value)) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let deserialfunc_writer = self
+            .fn_deserial
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(stringify!(#value)) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let initcond_writer = self
+            .const_initial_condition
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(#value) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let msfunc_writer = self
+            .fn_moving_state
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(stringify!(#value)) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let minvfunc_writer = self
+            .fn_moving_state_inverse
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(stringify!(#value)) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let mfinalfunc_writer = self
+            .fn_moving_finalize
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(stringify!(#value)) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let minitcond_writer = self
+            .const_moving_intial_condition
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(#value) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let sortop_writer = self
+            .const_sort_operator
+            .as_ref()
+            .map(|value| quote! { writer.bool(true).str(#value) })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let finalize_modify_writer = self
+            .const_finalize_modify
+            .as_ref()
+            .map(|value| quote! { match #value {
+                Some(::pgrx::pgrx_sql_entity_graph::FinalizeModify::ReadOnly) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_FINALIZE_READ_ONLY),
+                Some(::pgrx::pgrx_sql_entity_graph::FinalizeModify::Shareable) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_FINALIZE_SHAREABLE),
+                Some(::pgrx::pgrx_sql_entity_graph::FinalizeModify::ReadWrite) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_FINALIZE_READ_WRITE),
+                None => writer.bool(false),
+            } })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let moving_finalize_modify_writer = self
+            .const_moving_finalize_modify
+            .as_ref()
+            .map(|value| quote! { match #value {
+                Some(::pgrx::pgrx_sql_entity_graph::FinalizeModify::ReadOnly) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_FINALIZE_READ_ONLY),
+                Some(::pgrx::pgrx_sql_entity_graph::FinalizeModify::Shareable) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_FINALIZE_SHAREABLE),
+                Some(::pgrx::pgrx_sql_entity_graph::FinalizeModify::ReadWrite) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_FINALIZE_READ_WRITE),
+                None => writer.bool(false),
+            } })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let parallel_writer = self
+            .const_parallel
+            .as_ref()
+            .map(|value| quote! { match #value {
+                Some(::pgrx::pgrx_sql_entity_graph::ParallelOption::Safe) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_PARALLEL_SAFE),
+                Some(::pgrx::pgrx_sql_entity_graph::ParallelOption::Restricted) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_PARALLEL_RESTRICTED),
+                Some(::pgrx::pgrx_sql_entity_graph::ParallelOption::Unsafe) => writer.bool(true).u8(::pgrx::pgrx_sql_entity_graph::section::AGGREGATE_PARALLEL_UNSAFE),
+                None => writer.bool(false),
+            } })
+            .unwrap_or_else(|| quote! { writer.bool(false) });
+        let args_writer = self.type_args.section_writer_tokens(quote! { writer });
+        let stype_writer = self.type_stype.section_writer_tokens(quote! { writer });
+        let to_sql_config_writer = to_sql_config.section_writer_tokens(quote! { writer });
 
         quote! {
-            #[no_mangle]
-            #[doc(hidden)]
-            #[allow(unknown_lints, clippy::no_mangle_with_rust_abi)]
-            pub extern "Rust" fn #sql_graph_entity_fn_name() -> ::pgrx::pgrx_sql_entity_graph::SqlGraphEntity {
-                let submission = ::pgrx::pgrx_sql_entity_graph::PgAggregateEntity {
-                    full_path: ::core::any::type_name::<#target_ident>(),
-                    module_path: module_path!(),
-                    file: file!(),
-                    line: line!(),
-                    name: #name,
-                    ordered_set: #const_ordered_set,
-                    ty_id: ::core::any::TypeId::of::<#target_ident>(),
-                    args: #type_args_iter,
-                    direct_args: None #( .unwrap_or(Some(#type_order_by_args_iter)) )*,
-                    stype: #type_stype,
-                    sfunc: stringify!(#fn_state),
-                    combinefunc: None #( .unwrap_or(Some(stringify!(#fn_combine_iter))) )*,
-                    finalfunc: None #( .unwrap_or(Some(stringify!(#fn_finalize_iter))) )*,
-                    finalfunc_modify: None #( .unwrap_or(#const_finalize_modify_iter) )*,
-                    initcond: None #( .unwrap_or(Some(#const_initial_condition_iter)) )*,
-                    serialfunc: None #( .unwrap_or(Some(stringify!(#fn_serial_iter))) )*,
-                    deserialfunc: None #( .unwrap_or(Some(stringify!(#fn_deserial_iter))) )*,
-                    msfunc: None #( .unwrap_or(Some(stringify!(#fn_moving_state_iter))) )*,
-                    minvfunc: None #( .unwrap_or(Some(stringify!(#fn_moving_state_inverse_iter))) )*,
-                    mstype: None #( .unwrap_or(Some(#type_moving_state_entity_tokens_iter)) )*,
-                    mfinalfunc: None #( .unwrap_or(Some(stringify!(#fn_moving_finalize_iter))) )*,
-                    mfinalfunc_modify: None #( .unwrap_or(#const_moving_finalize_modify_iter) )*,
-                    minitcond: None #( .unwrap_or(Some(#const_moving_intial_condition_iter)) )*,
-                    sortop: None #( .unwrap_or(Some(#const_sort_operator_iter)) )*,
-                    parallel: None #( .unwrap_or(#const_parallel_iter) )*,
-                    hypothetical: #hypothetical,
-                    to_sql_config: #to_sql_config,
-                };
-                ::pgrx::pgrx_sql_entity_graph::SqlGraphEntity::Aggregate(submission)
-            }
+            ::pgrx::pgrx_sql_entity_graph::__pgrx_schema_entry!(
+                #sql_graph_entity_fn_name,
+                #total_len,
+                {
+                    let writer = ::pgrx::pgrx_sql_entity_graph::section::EntryWriter::<{ #total_len }>::new()
+                        .u32((#payload_len) as u32)
+                        .u8(::pgrx::pgrx_sql_entity_graph::section::ENTITY_AGGREGATE)
+                        .str(concat!(module_path!(), "::", stringify!(#target_ident)))
+                        .str(module_path!())
+                        .str(file!())
+                        .u32(line!())
+                        .str(#name)
+                        .bool(#const_ordered_set);
+                    let writer = { #args_writer };
+                    let writer = { #direct_args_writer };
+                    let writer = { #stype_writer };
+                    let writer = writer.str(stringify!(#fn_state));
+                    let writer = { #finalfunc_writer };
+                    let writer = { #finalize_modify_writer };
+                    let writer = { #combinefunc_writer };
+                    let writer = { #serialfunc_writer };
+                    let writer = { #deserialfunc_writer };
+                    let writer = { #initcond_writer };
+                    let writer = { #msfunc_writer };
+                    let writer = { #minvfunc_writer };
+                    let writer = { #moving_state_writer };
+                    let writer = { #mfinalfunc_writer };
+                    let writer = { #moving_finalize_modify_writer };
+                    let writer = { #minitcond_writer };
+                    let writer = { #sortop_writer };
+                    let writer = { #parallel_writer };
+                    let writer = writer.bool(#hypothetical);
+                    let writer = { #to_sql_config_writer };
+                    writer.finish()
+                }
+            );
         }
     }
 }
@@ -749,7 +1029,7 @@ fn get_target_ident(path: &Path) -> Result<Ident, syn::Error> {
 
 fn get_target_path(item_impl: &ItemImpl) -> Result<Path, syn::Error> {
     let target_ident = match &*item_impl.self_ty {
-        syn::Type::Path(ref type_path) => {
+        syn::Type::Path(type_path) => {
             let last_segment = type_path.path.segments.last().ok_or_else(|| {
                 syn::Error::new(
                     type_path.span(),
@@ -765,16 +1045,20 @@ fn get_target_path(item_impl: &ItemImpl) -> Result<Path, syn::Error> {
                         ))?;
                         match &first {
                             syn::GenericArgument::Type(Type::Path(ty_path)) => ty_path.path.clone(),
-                            _ => return Err(syn::Error::new(
-                                type_path.span(),
-                                "`#[pg_aggregate]` only works with `PgVarlena` declarations if they have a type path contained.",
-                            )),
+                            _ => {
+                                return Err(syn::Error::new(
+                                    type_path.span(),
+                                    "`#[pg_aggregate]` only works with `PgVarlena` declarations if they have a type path contained.",
+                                ));
+                            }
                         }
-                    },
-                    _ => return Err(syn::Error::new(
-                        type_path.span(),
-                        "`#[pg_aggregate]` only works with `PgVarlena` declarations if they have a type contained.",
-                    )),
+                    }
+                    _ => {
+                        return Err(syn::Error::new(
+                            type_path.span(),
+                            "`#[pg_aggregate]` only works with `PgVarlena` declarations if they have a type contained.",
+                        ));
+                    }
                 }
             } else {
                 type_path.path.clone()
@@ -784,13 +1068,27 @@ fn get_target_path(item_impl: &ItemImpl) -> Result<Path, syn::Error> {
             return Err(syn::Error::new(
                 something_else.span(),
                 "`#[pg_aggregate]` only works with types.",
-            ))
+            ));
         }
     };
     Ok(target_ident)
 }
 
 fn pg_extern_attr(item: &ImplItemFn) -> syn::Attribute {
+    match pg_extern_args(item) {
+        Some(args) => parse_quote! {
+            #[::pgrx::pg_extern(#args)]
+        },
+        None => parse_quote! {
+            #[::pgrx::pg_extern]
+        },
+    }
+}
+
+/// Parses the arguments of the `#[pgrx(...)]` attribute on `item`, if it has one.
+fn pg_extern_args(
+    item: &ImplItemFn,
+) -> Option<Punctuated<super::pg_extern::Attribute, syn::Token![,]>> {
     let mut found = None;
     for attr in item.attrs.iter() {
         match attr.path().segments.last() {
@@ -802,22 +1100,8 @@ fn pg_extern_attr(item: &ImplItemFn) -> syn::Attribute {
         };
     }
 
-    let attrs = if let Some(attr) = found {
-        let parser = Punctuated::<super::pg_extern::Attribute, syn::Token![,]>::parse_terminated;
-        let attrs = attr.parse_args_with(parser);
-        attrs.ok()
-    } else {
-        None
-    };
-
-    match attrs {
-        Some(args) => parse_quote! {
-            #[::pgrx::pg_extern(#args)]
-        },
-        None => parse_quote! {
-            #[::pgrx::pg_extern]
-        },
-    }
+    let parser = Punctuated::<super::pg_extern::Attribute, syn::Token![,]>::parse_terminated;
+    found?.parse_args_with(parser).ok()
 }
 
 fn get_impl_type_by_name<'a>(item_impl: &'a ItemImpl, name: &str) -> Option<&'a ImplItemType> {
@@ -902,7 +1186,7 @@ fn get_const_litstr(item: &ImplItemConst) -> syn::Result<Option<String>> {
 }
 
 fn remap_self_to_target(ty: &mut syn::Type, target: &syn::Ident) {
-    if let Type::Path(ref mut ty_path) = ty {
+    if let Type::Path(ty_path) = ty {
         for segment in ty_path.path.segments.iter_mut() {
             if segment.ident == "Self" {
                 segment.ident = target.clone()
@@ -923,7 +1207,7 @@ fn remap_self_to_target(ty: &mut syn::Type, target: &syn::Ident) {
     }
 }
 
-fn get_pgrx_attr_macro(attr_name: impl AsRef<str>, ty: &syn::Type) -> Option<TokenStream2> {
+fn get_pgrx_attr_macro(attr_name: &str, ty: &syn::Type) -> Option<TokenStream2> {
     match &ty {
         syn::Type::Macro(ty_macro) => {
             let mut found_pgrx = false;
@@ -932,7 +1216,7 @@ fn get_pgrx_attr_macro(attr_name: impl AsRef<str>, ty: &syn::Type) -> Option<Tok
             for (idx, segment) in ty_macro.mac.path.segments.iter().enumerate() {
                 match segment.ident.to_string().as_str() {
                     "pgrx" if idx == 0 => found_pgrx = true,
-                    attr if attr == attr_name.as_ref() => found_attr = true,
+                    attr if attr == attr_name => found_attr = true,
                     _ => (),
                 }
             }
@@ -946,12 +1230,73 @@ fn get_pgrx_attr_macro(attr_name: impl AsRef<str>, ty: &syn::Type) -> Option<Tok
     }
 }
 
+/// Lowercases the words of `name` and joins them with `_`, keeping the names that
+/// `convert_case`'s `to_case(Case::Snake)` produced for existing extensions.
+///
+/// Words end at `_`, `-` and spaces, which are dropped, and before the next character
+/// where a lowercase letter meets an uppercase letter or ASCII digit, an uppercase letter
+/// meets an ASCII digit, an ASCII digit meets a letter, or an acronym meets a capitalized
+/// word (`HTMLParser` becomes `html_parser`). `convert_case` classified grapheme clusters
+/// by their first character, so a name whose combining marks have no precomposed form can
+/// split differently here.
+fn snake_case(name: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Class {
+        Upper,
+        Lower,
+        Digit,
+        Delimiter,
+        Other,
+    }
+
+    let classes: Vec<(usize, Class)> = name
+        .char_indices()
+        .map(|(at, c)| {
+            let class = match c {
+                '_' | '-' | ' ' => Class::Delimiter,
+                '0'..='9' => Class::Digit,
+                c if c.is_uppercase() => Class::Upper,
+                c if c.is_lowercase() => Class::Lower,
+                _ => Class::Other,
+            };
+            (at, class)
+        })
+        .collect();
+
+    let mut words = Vec::new();
+    let mut start = 0;
+    for (i, &(at, class)) in classes.iter().enumerate() {
+        let next = classes.get(i + 1).map(|&(_, class)| class);
+        let ends_word = match (class, next) {
+            (Class::Delimiter, _) => {
+                words.push(&name[start..at]);
+                start = at + 1;
+                false
+            }
+            (Class::Lower, Some(Class::Upper | Class::Digit))
+            | (Class::Upper, Some(Class::Digit))
+            | (Class::Digit, Some(Class::Upper | Class::Lower)) => true,
+            (Class::Upper, Some(Class::Upper)) => {
+                classes.get(i + 2).is_some_and(|&(_, class)| class == Class::Lower)
+            }
+            _ => false,
+        };
+        if ends_word {
+            let end = classes[i + 1].0;
+            words.push(&name[start..end]);
+            start = end;
+        }
+    }
+    words.push(&name[start..]);
+    words.iter().map(|word| word.to_lowercase()).collect::<Vec<_>>().join("_")
+}
+
 #[cfg(test)]
 mod tests {
     use super::PgAggregate;
     use eyre::Result;
     use quote::ToTokens;
-    use syn::{parse_quote, ItemImpl};
+    use syn::{ItemImpl, parse_quote};
 
     #[test]
     fn agg_required_only() -> Result<()> {
@@ -1013,7 +1358,7 @@ mod tests {
                     todo!()
                 }
 
-                fn deserial(current: Self::State, _buf: Vec<u8>, _internal: PgBox<Self>) -> PgBox<Self> {
+                fn deserial(_buf: Vec<u8>) -> Self::State {
                     todo!()
                 }
 
@@ -1045,6 +1390,44 @@ mod tests {
     }
 
     #[test]
+    fn agg_deserial_has_postgres_signature() -> Result<()> {
+        let tokens: ItemImpl = parse_quote! {
+            #[pg_aggregate]
+            impl Aggregate<DemoName> for DemoAgg {
+                type State = Internal;
+                type Args = i32;
+
+                fn state(current: Self::State, arg: Self::Args) -> Self::State {
+                    todo!()
+                }
+
+                #[pgrx(parallel_safe)]
+                fn deserial(buf: Vec<u8>) -> Self::State {
+                    todo!()
+                }
+            }
+        };
+
+        let agg = PgAggregate::new(tokens)?;
+        let deserial = agg
+            .0
+            .pg_externs
+            .iter()
+            .find(|func| func.sig.ident == "demo_agg_demo_name_deserial")
+            .expect("deserial extern should be generated");
+
+        assert_eq!(deserial.sig.inputs.len(), 3);
+        let signature = deserial.sig.to_token_stream().to_string();
+        assert!(signature.contains("buf : Vec < u8 >"));
+        assert!(signature.contains("_internal : :: pgrx :: datum :: Internal"));
+        assert!(signature.ends_with("-> Internal"));
+        assert!(deserial.attrs.iter().any(|attr| {
+            attr.to_token_stream().to_string().contains("pg_extern (parallel_safe , strict)")
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn agg_missing_required() -> Result<()> {
         // This is not valid as it is missing required types/consts.
         let tokens: ItemImpl = parse_quote! {
@@ -1055,5 +1438,25 @@ mod tests {
         let agg = PgAggregate::new(tokens);
         assert!(agg.is_err());
         Ok(())
+    }
+
+    /// Expected values are what `convert_case` 0.12 produced for the same input.
+    #[test]
+    fn snake_case_matches_convert_case() {
+        for (input, expected) in [
+            ("DemoSum_i32", "demo_sum_i_32"),
+            ("IntegerAvgState_i64", "integer_avg_state_i_64"),
+            ("HTMLParser_u8", "html_parser_u_8"),
+            ("FirstJson_JsonB", "first_json_json_b"),
+            ("MyAGG2_Vec", "my_agg_2_vec"),
+            ("a1b2C3", "a_1_b_2_c_3"),
+            ("Agg__x", "agg__x"),
+            ("agg-x y", "agg_x_y"),
+            ("_x", "_x"),
+            ("ÀbcDéf_ÉÉx", "àbc_déf_é_éx"),
+            ("", ""),
+        ] {
+            assert_eq!(super::snake_case(input), expected, "for {input:?}");
+        }
     }
 }

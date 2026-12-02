@@ -17,48 +17,39 @@ mod anyarray;
 mod anyelement;
 mod array;
 mod borrow;
-mod date;
-pub mod datetime_support;
+mod bytea_type;
 mod from;
-mod geo;
+pub mod geo;
 mod inet;
 mod internal;
-mod interval;
 mod into;
 mod json;
 pub mod numeric;
 pub mod numeric_support;
 #[deny(unsafe_op_in_unsafe_fn)]
 mod range;
-mod time;
-mod time_stamp;
-mod time_stamp_with_timezone;
-mod time_with_timezone;
+pub mod tsearch;
 mod tuples;
 mod unbox;
 mod uuid;
 mod varlena;
-mod with_typeid;
 
-pub use self::time::*;
 pub use self::uuid::*;
+pub use crate::datetime::support as datetime_support;
+pub use crate::datetime::*;
 pub use anyarray::*;
 pub use anyelement::*;
 pub use array::*;
 pub use borrow::*;
-pub use date::*;
-pub use datetime_support::*;
+pub use bytea_type::*;
 pub use from::*;
 pub use inet::*;
 pub use internal::*;
-pub use interval::*;
 pub use into::*;
 pub use json::*;
 pub use numeric::{AnyNumeric, Numeric};
 pub use range::*;
-pub use time_stamp::*;
-pub use time_stamp_with_timezone::*;
-pub use time_with_timezone::*;
+pub use tsearch::{TsQuery, TsQueryBuf, TsVector, TsVectorBuf};
 pub use unbox::*;
 pub use varlena::*;
 
@@ -66,9 +57,6 @@ use crate::memcx::MemCx;
 use crate::pg_sys;
 use core::marker::PhantomData;
 use core::ptr;
-#[doc(hidden)]
-pub use with_typeid::nonstatic_typeid;
-pub use with_typeid::{WithArrayTypeIds, WithSizedTypeIds, WithTypeIds, WithVarlenaTypeIds};
 
 /// How Postgres represents datatypes
 ///

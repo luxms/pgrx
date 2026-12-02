@@ -70,9 +70,9 @@ unsafe impl Enlist for pg_sys::Oid {
     }
 }
 
-#[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+#[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18", feature = "pg19"))]
 impl Sealed for pg_sys::TransactionId {}
-#[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+#[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18", feature = "pg19"))]
 unsafe impl Enlist for pg_sys::TransactionId {
     const LIST_TAG: pg_sys::NodeTag = pg_sys::NodeTag::T_XidList;
 
@@ -112,9 +112,10 @@ impl<'cx, T: Enlist> List<'cx, T> {
                 // No silly reasoning, simply allocate ~2 cache lines for a list
                 let list_size = 128;
                 unsafe {
-                    let list: *mut pg_sys::List = mcx.alloc_bytes(list_size).cast();
+                    let list: *mut pg_sys::List =
+                        mcx.alloc_bytes(list_size).unwrap().cast().as_ptr();
                     assert!(list.is_non_null());
-                    (*list).type_ = T::LIST_TAG;
+                    pg_sys::NodeSetTag!(list, T::LIST_TAG).get();
                     (*list).max_length = ((list_size - mem::size_of::<pg_sys::List>())
                         / mem::size_of::<pg_sys::ListCell>())
                         as _;
@@ -361,7 +362,7 @@ pub struct Drain<'a, 'cx, T> {
     raw: *mut pg_sys::List,
 }
 
-impl<T> Drop for Drain<'_, '_, T> {
+impl<'a, 'cx, T> Drop for Drain<'a, 'cx, T> {
     fn drop(&mut self) {
         if self.raw.is_null() {
             return;

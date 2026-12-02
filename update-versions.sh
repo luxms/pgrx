@@ -47,6 +47,8 @@ INCLUDE_FOR_DEP_UPDATES=(
 # versions bumped at release time.
 EXCLUDE_FROM_VERSION_BUMP=(
   'cargo-pgrx/src/templates/cargo_toml'
+  'cargo-pgrx/tests/fixtures/workspace/Cargo.toml'
+  'cargo-pgrx/tests/fixtures/workspace/hello/Cargo.toml'
   'tools/version-updater/Cargo.toml'
 )
 
@@ -66,6 +68,13 @@ cargo run -p pgrx-version-updater \
 
 
 echo "Generating bindings -- this may take a few moments"
-PGRX_PG_SYS_GENERATE_BINDINGS_FOR_RELEASE=1 cargo test --no-run $CARGO_QUIET_FLAG --workspace --no-default-features --features "pg${PG_VER:-14}"
+# cshim is required: without it, bindgen omits __pgrx_cshim wrappers for Postgres
+# macros and static-inline helpers that have no linkable symbol.
+# Generation must run on x86_64-unknown-linux-gnu, the docs.rs target. A run that
+# misses a supported PostgreSQL version writes a partial C macro snapshot that must
+# not be committed; its warning is hidden without VERBOSE, so releases set
+# PGRX_PG_SYS_RELEASE_REQUIRE_ALL_VERSIONS=1 to make such a run fail instead.
+# Only pgrx-pg-sys's build script writes these files, so nothing else needs building.
+PGRX_PG_SYS_GENERATE_BINDINGS_FOR_RELEASE=1 cargo build $CARGO_QUIET_FLAG -p pgrx-pg-sys --no-default-features --features "pg${PG_VER:-15} cshim"
 
 echo "Done!"

@@ -8,21 +8,26 @@
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
 #![allow(clippy::question_mark)]
-use super::{unbox, UnboxDatum};
-use crate::array::RawArray;
+#![allow(
+    unused_unsafe,
+    reason = "docs.rs builds replace generated C macros with shells, some of which need no unsafe"
+)]
+use super::{UnboxDatum, lookup_type_name, unbox};
+use crate::array::{RawArray, Scalar};
+use crate::layout::*;
 use crate::nullable::{
-    BitSliceNulls, IntoNullableIterator, MaybeStrictNulls, NullLayout, Nullable, NullableContainer,
+    IntoNullableIterator, MaybeStrictNulls, NullBitmap, NullLayout, Nullable, NullableContainer,
 };
 use crate::toast::Toast;
-use crate::{layout::*, nullable};
-use crate::{pg_sys, FromDatum, IntoDatum, PgMemoryContexts};
+use crate::{FromDatum, IntoDatum, PgMemoryContexts, pg_sys};
 use core::fmt::{Debug, Formatter};
 use core::ops::DerefMut;
 use core::ptr::NonNull;
 use pgrx_sql_entity_graph::metadata::{
-    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+    ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable, array_argument_sql,
+    array_return_sql,
 };
-use serde::{Serialize, Serializer};
+use serde::Serializer;
 use std::iter::FusedIterator;
 
 /** An array of some type (eg. `TEXT[]`, `int[]`)
@@ -61,7 +66,7 @@ fn with_vec(elems: Array<String>) {
 // An array is a detoasted varlena type, so we reason about the lifetime of
 // the memory context that the varlena is actually detoasted into.
 pub struct Array<'mcx, T> {
-    null_slice: MaybeStrictNulls<BitSliceNulls<'mcx>>,
+    null_slice: MaybeStrictNulls<NullBitmap<'mcx>>,
     slide_impl: ChaChaSlideImpl<T>,
     // Rust drops in FIFO order, drop this last
     raw: Toast<RawArray>,
@@ -78,15 +83,95 @@ where
 
 type ChaChaSlideImpl<T> = Box<dyn casper::ChaChaSlide<T>>;
 
-impl<'mcx, T: UnboxDatum> serde::Serialize for Array<'mcx, T>
-where
-    for<'arr> <T as UnboxDatum>::As<'arr>: Serialize,
-{
+// Serde `Serialize` impls for `Array<'mcx, T>` and `VariadicArray<'mcx, T>`.
+//
+// We cannot use a single blanket `impl<T: UnboxDatum> Serialize for Array<'mcx, T>` because of the GAT bound `UnboxDatum::As<'src> where Self: 'src`: combined with a `for<'arr>` HRTB in a blanket impl it forces `'mcx: 'static`, ruling out reference element types such as `&'mcx str` (see issue #...).  Instead we generate one `Serialize` impl per concrete element type via the macros below.
+macro_rules! impl_array_serialize_owned {
+    ($($t:ty),* $(,)?) => {
+        $(
+            impl<'mcx> serde::Serialize for Array<'mcx, $t> {
+                fn serialize<S>(
+                    &self,
+                    serializer: S,
+                ) -> Result<<S as Serializer>::Ok, <S as Serializer>::Error>
+                where
+                    S: Serializer,
+                {
+                    serializer.collect_seq(self.iter())
+                }
+            }
+
+            impl<'mcx> serde::Serialize for VariadicArray<'mcx, $t> {
+                fn serialize<S>(
+                    &self,
+                    serializer: S,
+                ) -> Result<<S as Serializer>::Ok, <S as Serializer>::Error>
+                where
+                    S: Serializer,
+                {
+                    serializer.collect_seq(self.0.iter())
+                }
+            }
+        )*
+    };
+}
+
+impl_array_serialize_owned!(
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    f32,
+    f64,
+    crate::pg_sys::Oid,
+    alloc::string::String,
+    alloc::ffi::CString,
+    crate::datetime::Date,
+    crate::datetime::Time,
+    crate::datetime::Timestamp,
+    crate::datetime::TimestampWithTimeZone,
+    crate::datetime::TimeWithTimeZone,
+    crate::datetime::Interval,
+    crate::datum::Json,
+    crate::datum::JsonB,
+);
+
+// Reference element types: each gets a hand-written impl whose function body resolves
+// the GAT lifetime at the call site (no HRTB at the impl boundary).
+impl<'mcx> serde::Serialize for Array<'mcx, &'mcx str> {
     fn serialize<S>(&self, serializer: S) -> Result<<S as Serializer>::Ok, <S as Serializer>::Error>
     where
         S: Serializer,
     {
         serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'mcx> serde::Serialize for VariadicArray<'mcx, &'mcx str> {
+    fn serialize<S>(&self, serializer: S) -> Result<<S as Serializer>::Ok, <S as Serializer>::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
+impl<'mcx> serde::Serialize for Array<'mcx, &'mcx [u8]> {
+    fn serialize<S>(&self, serializer: S) -> Result<<S as Serializer>::Ok, <S as Serializer>::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'mcx> serde::Serialize for VariadicArray<'mcx, &'mcx [u8]> {
+    fn serialize<S>(&self, serializer: S) -> Result<<S as Serializer>::Ok, <S as Serializer>::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(self.0.iter())
     }
 }
 
@@ -96,12 +181,23 @@ impl<'mcx, T: UnboxDatum> Array<'mcx, T> {
     ///
     /// This function requires that the RawArray was obtained in a properly-constructed form
     /// (probably from Postgres).
-    pub(crate) unsafe fn deconstruct_from(mut raw: Toast<RawArray>) -> Array<'mcx, T> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`UnboxDatum::can_unbox`] rejects the element type.
+    pub(crate) unsafe fn deconstruct_from(raw: Toast<RawArray>) -> Array<'mcx, T> {
         let oid = raw.oid();
         let elem_layout = Layout::lookup_oid(oid);
-        let null_inner = raw
-            .nulls_bitslice()
-            .map(|nonnull| unsafe { nullable::BitSliceNulls(&*nonnull.as_ptr()) });
+        // Every element unboxes through `T::unbox`, which may rely on this check.
+        if !T::can_unbox(elem_layout.size.as_typlen(), elem_layout.pass == PassBy::Value) {
+            panic!(
+                "cannot unbox elements of type {} as {}",
+                lookup_type_name(oid),
+                core::any::type_name::<T>()
+            );
+        }
+        // SAFETY: `Array` keeps `raw`, which it drops last, for 'mcx and never writes to it.
+        let null_inner = unsafe { raw.null_bitmap() };
         let null_slice = MaybeStrictNulls::new(null_inner);
         // do a little two-step before jumping into the Cha-Cha Slide and figure out
         // which implementation is correct for the type of element in this Array.
@@ -189,7 +285,7 @@ impl<'mcx, T: UnboxDatum> Array<'mcx, T> {
     /// Retrieve a value from a known-nullable (not strict) array.
     fn get_nullable_inner<'arr>(
         &'arr self,
-        nulls: &'arr BitSliceNulls,
+        nulls: &'arr NullBitmap,
         index: usize,
     ) -> Option<Option<T::As<'arr>>> {
         // This assertion should only fail if null_slice is longer than the
@@ -385,7 +481,7 @@ where
 impl<'mcx, T: UnboxDatum> NullableContainer<'mcx, usize, <T as unbox::UnboxDatum>::As<'mcx>>
     for Array<'mcx, T>
 {
-    type Layout = MaybeStrictNulls<BitSliceNulls<'mcx>>;
+    type Layout = MaybeStrictNulls<NullBitmap<'mcx>>;
 
     #[inline]
     fn get_layout(&'mcx self) -> &'mcx Self::Layout {
@@ -412,101 +508,33 @@ pub enum ArraySliceError {
     ContainsNulls,
 }
 
-#[cfg(target_pointer_width = "64")]
-impl Array<'_, f64> {
-    /// Returns a slice of `f64`s which comprise this [`Array`].
+impl<T> Array<'_, T>
+where
+    T: Scalar,
+{
+    /// Returns the slice of `T` within this [`Array`].
     ///
     /// # Errors
     ///
     /// Returns a [`ArraySliceError::ContainsNulls`] error if this [`Array`] contains one or more
     /// SQL "NULL" values.  In this case, you'd likely want to fallback to using [`Array::iter()`].
     #[inline]
-    pub fn as_slice(&self) -> Result<&[f64], ArraySliceError> {
-        as_slice(self)
-    }
-}
+    pub fn as_slice(&self) -> Result<&[T], ArraySliceError> {
+        if self.contains_nulls() {
+            return Err(ArraySliceError::ContainsNulls);
+        }
 
-impl Array<'_, f32> {
-    /// Returns a slice of `f32`s which comprise this [`Array`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ArraySliceError::ContainsNulls`] error if this [`Array`] contains one or more
-    /// SQL "NULL" values.  In this case, you'd likely want to fallback to using [`Array::iter()`].
-    #[inline]
-    pub fn as_slice(&self) -> Result<&[f32], ArraySliceError> {
-        as_slice(self)
+        // SAFETY: Sound if the bound of `T: Scalar` holds and the type fulfills those requirements
+        let slice =
+            unsafe { std::slice::from_raw_parts(self.raw.data_ptr() as *const _, self.len()) };
+        Ok(slice)
     }
-}
-
-#[cfg(target_pointer_width = "64")]
-impl Array<'_, i64> {
-    /// Returns a slice of `i64`s which comprise this [`Array`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ArraySliceError::ContainsNulls`] error if this [`Array`] contains one or more
-    /// SQL "NULL" values.  In this case, you'd likely want to fallback to using [`Array::iter()`].
-    #[inline]
-    pub fn as_slice(&self) -> Result<&[i64], ArraySliceError> {
-        as_slice(self)
-    }
-}
-
-impl Array<'_, i32> {
-    /// Returns a slice of `i32`s which comprise this [`Array`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ArraySliceError::ContainsNulls`] error if this [`Array`] contains one or more
-    /// SQL "NULL" values.  In this case, you'd likely want to fallback to using [`Array::iter()`].
-    #[inline]
-    pub fn as_slice(&self) -> Result<&[i32], ArraySliceError> {
-        as_slice(self)
-    }
-}
-
-impl Array<'_, i16> {
-    /// Returns a slice of `i16`s which comprise this [`Array`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ArraySliceError::ContainsNulls`] error if this [`Array`] contains one or more
-    /// SQL "NULL" values.  In this case, you'd likely want to fallback to using [`Array::iter()`].
-    #[inline]
-    pub fn as_slice(&self) -> Result<&[i16], ArraySliceError> {
-        as_slice(self)
-    }
-}
-
-impl Array<'_, i8> {
-    /// Returns a slice of `i8`s which comprise this [`Array`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ArraySliceError::ContainsNulls`] error if this [`Array`] contains one or more
-    /// SQL "NULL" values.  In this case, you'd likely want to fallback to using [`Array::iter()`].
-    #[inline]
-    pub fn as_slice(&self) -> Result<&[i8], ArraySliceError> {
-        as_slice(self)
-    }
-}
-
-#[inline(always)]
-fn as_slice<'a, T: Sized>(array: &'a Array<'_, T>) -> Result<&'a [T], ArraySliceError> {
-    if array.contains_nulls() {
-        return Err(ArraySliceError::ContainsNulls);
-    }
-
-    let slice =
-        unsafe { std::slice::from_raw_parts(array.raw.data_ptr() as *const _, array.len()) };
-    Ok(slice)
 }
 
 mod casper {
     use super::UnboxDatum;
     use crate::layout::Align;
-    use crate::{pg_sys, varlena, Array};
+    use crate::{Array, pg_sys};
 
     // it's a pop-culture reference (https://en.wikipedia.org/wiki/Cha_Cha_Slide) not some fancy crypto thing you nerd
     /// Describes how to instantiate a value `T` from an [`Array`] and its backing byte array pointer.
@@ -560,12 +588,14 @@ mod casper {
             ptr: *const u8,
         ) -> Option<T::As<'arr>> {
             // This branch is optimized away (because `N` is constant).
+            // Widen the value as PostgreSQL's fetch_att does, so the Datum equals one read from a
+            // tuple: CharGetDatum widens a C char with that type's signedness, and
+            // Int16GetDatum and Int32GetDatum sign-extend. Readers that accept a narrower type,
+            // such as i64 for int4, read a negative value correctly only from that form.
             let datum = match N {
-                // for match with `Datum`, read through that directly to
-                // preserve provenance (may not be relevant but doesn't hurt).
-                1 => pg_sys::Datum::from(byval_read::<u8>(ptr)),
-                2 => pg_sys::Datum::from(byval_read::<u16>(ptr)),
-                4 => pg_sys::Datum::from(byval_read::<u32>(ptr)),
+                1 => pg_sys::Datum::from(byval_read::<pg_sys::__pgrx_c_macros::CCharRepr>(ptr)),
+                2 => pg_sys::Datum::from(byval_read::<i16>(ptr)),
+                4 => pg_sys::Datum::from(byval_read::<i32>(ptr)),
                 8 => pg_sys::Datum::from(byval_read::<u64>(ptr)),
                 _ => unreachable!("`N` must be 1, 2, 4, or 8 (got {N})"),
             };
@@ -600,9 +630,10 @@ mod casper {
 
         #[inline]
         unsafe fn hop_size(&self, ptr: *const u8) -> usize {
-            // SAFETY: This uses the varsize_any function to be safe,
+            // SAFETY: The generated size operation accepts the varlena's packed header,
             // and the caller was informed of pointer requirements.
-            let varsize = varlena::varsize_any(ptr.cast());
+            let varsize =
+                unsafe { pg_sys::VARSIZE_ANY!(ptr.cast::<pg_sys::varlena>()).get() as usize };
 
             // Now make sure this is aligned-up
             self.align.pad(varsize)
@@ -659,18 +690,6 @@ mod casper {
 }
 
 pub struct VariadicArray<'mcx, T>(Array<'mcx, T>);
-
-impl<'mcx, T: UnboxDatum> Serialize for VariadicArray<'mcx, T>
-where
-    for<'arr> <T as UnboxDatum>::As<'arr>: Serialize,
-{
-    fn serialize<S>(&self, serializer: S) -> Result<<S as Serializer>::Ok, <S as Serializer>::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_seq(self.0.iter())
-    }
-}
 
 impl<'mcx, T: UnboxDatum> VariadicArray<'mcx, T> {
     pub(crate) fn wrap_array(arr: Array<'mcx, T>) -> Self {
@@ -955,9 +974,23 @@ impl<T: IntoDatum> IntoDatum for Array<'_, T> {
         unsafe { pg_sys::get_array_type(T::type_oid()) }
     }
 
+    fn is_compatible_with(other: pg_sys::Oid) -> bool {
+        Self::type_oid() == other || element_is_compatible::<T>(other)
+    }
+
     fn composite_type_oid(&self) -> Option<pg_sys::Oid> {
         Some(unsafe { pg_sys::get_array_type(self.raw.oid()) })
     }
+}
+
+/// Is `array_type` an array whose element type `T` can read? `Array` and `Vec` read each element
+/// with the array's own element layout, so `T` reading an element is as sound as `T` reading a
+/// lone value of the element type, which is what [`IntoDatum::is_compatible_with`] promises.
+fn element_is_compatible<T: IntoDatum>(array_type: pg_sys::Oid) -> bool {
+    // SAFETY: get_element_type takes the OID by value and only looks it up in the type cache. It
+    // returns InvalidOid for an OID that is not an array type or that names no type.
+    let element_type = unsafe { pg_sys::get_element_type(array_type) };
+    element_type != pg_sys::Oid::INVALID && T::is_compatible_with(element_type)
 }
 
 impl<T> FromDatum for Vec<T>
@@ -979,7 +1012,7 @@ where
     }
 
     unsafe fn from_datum_in_memory_context(
-        memory_context: PgMemoryContexts,
+        mut memory_context: PgMemoryContexts,
         datum: pg_sys::Datum,
         is_null: bool,
         typoid: pg_sys::Oid,
@@ -987,8 +1020,21 @@ where
     where
         Self: Sized,
     {
-        Array::<T>::from_datum_in_memory_context(memory_context, datum, is_null, typoid)
-            .map(|array| array.iter_deny_null().collect::<Vec<_>>())
+        // Unbox in `memory_context` too: an element such as a `PgBox` copies itself into
+        // CurrentMemoryContext.
+        // SAFETY: the caller passes a live `memory_context` and a Datum this type can read, on
+        // the backend thread. Nothing here resets the context that `switch_to` restores.
+        unsafe {
+            memory_context.switch_to(|_| {
+                Array::<T>::from_datum_in_memory_context(
+                    PgMemoryContexts::CurrentMemoryContext,
+                    datum,
+                    is_null,
+                    typoid,
+                )
+                .map(|array| array.iter_deny_null().collect::<Vec<_>>())
+            })
+        }
     }
 }
 
@@ -1007,7 +1053,7 @@ where
     }
 
     unsafe fn from_datum_in_memory_context(
-        memory_context: PgMemoryContexts,
+        mut memory_context: PgMemoryContexts,
         datum: pg_sys::Datum,
         is_null: bool,
         typoid: pg_sys::Oid,
@@ -1015,17 +1061,29 @@ where
     where
         Self: Sized,
     {
-        Array::<T>::from_datum_in_memory_context(memory_context, datum, is_null, typoid)
-            .map(|array| array.iter().collect::<Vec<_>>())
+        // SAFETY: as for `Vec<T>`, which this matches except that it keeps NULL elements.
+        unsafe {
+            memory_context.switch_to(|_| {
+                Array::<T>::from_datum_in_memory_context(
+                    PgMemoryContexts::CurrentMemoryContext,
+                    datum,
+                    is_null,
+                    typoid,
+                )
+                .map(|array| array.iter().collect::<Vec<_>>())
+            })
+        }
     }
 }
 
 #[inline]
 /// Converts an iterator into an array datum
 fn array_datum_from_iter<T: IntoDatum>(elements: impl Iterator<Item = T>) -> Option<pg_sys::Datum> {
+    // For a `#[derive(PostgresType)]` type, `type_oid` is a catalog lookup, so look it up once.
+    let element_type = T::type_oid();
     let mut state = unsafe {
         pg_sys::initArrayResult(
-            T::type_oid(),
+            element_type,
             PgMemoryContexts::CurrentMemoryContext.value(),
             // All elements use the same memory context
             false,
@@ -1040,7 +1098,7 @@ fn array_datum_from_iter<T: IntoDatum>(elements: impl Iterator<Item = T>) -> Opt
                 state,
                 datum.unwrap_or(0.into()),
                 isnull,
-                T::type_oid(),
+                element_type,
                 PgMemoryContexts::CurrentMemoryContext.value(),
             );
         }
@@ -1064,6 +1122,10 @@ where
         unsafe { pg_sys::get_array_type(T::type_oid()) }
     }
 
+    fn is_compatible_with(other: pg_sys::Oid) -> bool {
+        Self::type_oid() == other || element_is_compatible::<T>(other)
+    }
+
     #[allow(clippy::get_first)] // https://github.com/pgcentralfoundation/pgrx/issues/1363
     fn composite_type_oid(&self) -> Option<pg_sys::Oid> {
         // the composite type oid for a vec of composite types is the array type of the base composite type
@@ -1071,11 +1133,6 @@ where
         #[allow(clippy::get_first)]
         self.get(0)
             .and_then(|v| v.composite_type_oid().map(|oid| unsafe { pg_sys::get_array_type(oid) }))
-    }
-
-    #[inline]
-    fn is_compatible_with(other: pg_sys::Oid) -> bool {
-        Self::type_oid() == other || other == unsafe { pg_sys::get_array_type(T::type_oid()) }
     }
 }
 
@@ -1090,67 +1147,24 @@ where
     fn type_oid() -> pg_sys::Oid {
         unsafe { pg_sys::get_array_type(T::type_oid()) }
     }
-
-    #[inline]
-    fn is_compatible_with(other: pg_sys::Oid) -> bool {
-        Self::type_oid() == other || other == unsafe { pg_sys::get_array_type(T::type_oid()) }
-    }
 }
 
 unsafe impl<T> SqlTranslatable for Array<'_, T>
 where
     T: SqlTranslatable,
 {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        match T::argument_sql()? {
-            SqlMapping::As(sql) => Ok(SqlMapping::As(format!("{sql}[]"))),
-            SqlMapping::Skip => Err(ArgumentError::SkipInArray),
-            SqlMapping::Composite { .. } => Ok(SqlMapping::Composite { array_brackets: true }),
-        }
-    }
-
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        match T::return_sql()? {
-            Returns::One(SqlMapping::As(sql)) => {
-                Ok(Returns::One(SqlMapping::As(format!("{sql}[]"))))
-            }
-            Returns::One(SqlMapping::Composite { array_brackets: _ }) => {
-                Ok(Returns::One(SqlMapping::Composite { array_brackets: true }))
-            }
-            Returns::One(SqlMapping::Skip) => Err(ReturnsError::SkipInArray),
-            Returns::SetOf(_) => Err(ReturnsError::SetOfInArray),
-            Returns::Table(_) => Err(ReturnsError::TableInArray),
-        }
-    }
+    const TYPE_IDENT: &'static str = T::TYPE_IDENT;
+    const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin = T::TYPE_ORIGIN;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = array_argument_sql(T::ARGUMENT_SQL);
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> = array_return_sql(T::RETURN_SQL);
 }
 
 unsafe impl<T> SqlTranslatable for VariadicArray<'_, T>
 where
     T: SqlTranslatable,
 {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        match T::argument_sql()? {
-            SqlMapping::As(sql) => Ok(SqlMapping::As(format!("{sql}[]"))),
-            SqlMapping::Skip => Err(ArgumentError::SkipInArray),
-            SqlMapping::Composite { .. } => Ok(SqlMapping::Composite { array_brackets: true }),
-        }
-    }
-
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        match T::return_sql()? {
-            Returns::One(SqlMapping::As(sql)) => {
-                Ok(Returns::One(SqlMapping::As(format!("{sql}[]"))))
-            }
-            Returns::One(SqlMapping::Composite { array_brackets: _ }) => {
-                Ok(Returns::One(SqlMapping::Composite { array_brackets: true }))
-            }
-            Returns::One(SqlMapping::Skip) => Err(ReturnsError::SkipInArray),
-            Returns::SetOf(_) => Err(ReturnsError::SetOfInArray),
-            Returns::Table(_) => Err(ReturnsError::TableInArray),
-        }
-    }
-
-    fn variadic() -> bool {
-        true
-    }
+    const TYPE_IDENT: &'static str = T::TYPE_IDENT;
+    const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin = T::TYPE_ORIGIN;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = array_argument_sql(T::ARGUMENT_SQL);
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> = array_return_sql(T::RETURN_SQL);
 }

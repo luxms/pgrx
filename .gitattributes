@@ -1,0 +1,14 @@
+# https://git-scm.com/docs/gitattributes
+
+# https://docs.gitlab.com/user/project/merge_requests/changes#collapse-generated-files
+# https://github.com/github-linguist/linguist/blob/-/docs/overrides.md#generated-code
+[attr]generated gitlab-generated linguist-generated
+
+# Preserve LF line endings in golden files during checkout.
+/cargo-pgrx/tests/fixtures/**/*.toml text eol=lf
+# pgrx-c-macros tests edit these fixtures as text.
+/pgrx-c-macros/tests/fixtures/** text eol=lf
+/pgrx-pg-sys/src/include/*.rs generated
+/pgrx-pg-sys/src/include/cmacros/**/*.rs generated
+# The CI scripts run under bash on Windows too.
+/tools/ci/** text eol=lf

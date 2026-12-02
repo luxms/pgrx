@@ -1,152 +1,484 @@
-# Cross compiling `pgrx` (on Linux)
+# Cross compiling `pgrx` extensions
 
-*Warning: this guide is still a work in progress!*
+Cross compiling builds an extension on one machine, the build host, for another
+platform, the target. `pgrx-pg-sys` generates its bindings from the target's
+PostgreSQL headers, and the package is laid out for the directories the target's
+`pg_config` reports. pgrx gets both from a *target bundle*: one file, made from
+the target's PostgreSQL, that `cargo pgrx package` builds from anywhere else.
 
-## Caveats
+1. On the target platform, with the script from the pgrx release your extension
+   uses:
 
-Note that guide is fairly preliminary and does not cover many cases, most notably:
+    ```sh
+    sh pgrx-collect-partial-bundle.sh --target=aarch64-unknown-linux-gnu
+    ```
 
-1. This does not (yet) cover cross compiling with `cargo pgrx` (planned). Note that this means this documentation may only be useful to a small set of users.
+    This writes `pgrx-pg18-aarch64-unknown-linux-gnu.partial.tar.gz`, named for
+    the PostgreSQL major version and the platform.
 
-2. Cross-compiling the `cshim` is not (yet?) supported. You should ensure that the `pgrx/cshim` cargo feature is disabled when you perform the cross-build.
+2. Copy that file to the build host.
 
-3. This guide is assuming that you are cross compiling between `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (either direction works).
+3. On the build host, with a Rust toolchain and linker for the target, and Clang
+   with the target's system headers as described under
+   [What the build host needs](#what-the-build-host-needs):
 
-    - Compiling between other architectures (but still Linux on both ends) will likely be similar, but are left as an exercise for the reader.
-    - Compiling between other OSes is... considerably more difficult, and not officially supported at the moment (although it is possible with quite a bit of pain).
-    - Non-`gnu` linux targets have not been investigated at all (this mostly applies to `-musl` targets like Alpine, as I doubt PG will work well under uclibc).
+    ```sh
+    cargo pgrx package --bundle pgrx-pg18-aarch64-unknown-linux-gnu.partial.tar.gz
+    ```
 
-    Other cases are encouraged to investigate Docker, QEMU, and so on -- it's honestly probably the easier path for a lot of cases.
+`cargo pgrx package` is the only command that builds for another platform, and a
+bundle is the only way to tell it which one.
 
-An additional caveat (one that is unrelated to the document's completeness) is that the cross-compilation process is highly specific to your Linux distribution, unfortunately. This guide covers Debian (where it's easy) and Fedora (where it's hard). The Debian steps should apply to any `apt`-using distribution, and most of the Fedora steps will apply to other distributions with minimal conversion.
+That is a *partial bundle*: the target's server headers and what its `pg_config`
+reports, and nothing generated. The build host does the generating, so it needs
+Clang and the target's system headers. A *full bundle* moves the generating to
+the target. The build host then needs only a linker, but the target needs Rust,
+Clang and your extension's source, and the bundle must be made again for every
+pgrx upgrade.
 
-# System reqirements
+| | Partial bundle | Full bundle |
+| --- | --- | --- |
+| Made on the target with | a POSIX shell, `tar`, and the PostgreSQL to build for | Rust, Clang, your extension's source, and the PostgreSQL to build for |
+| Made again when | the target's PostgreSQL changes | the target's PostgreSQL, the pgrx version or the `cshim` feature changes |
+| The build host needs | a linker, Clang, and the target's system headers | a linker |
 
-1. Postgres headers configured for the target (which we'll talk about shortly).
-2. A cross compilation toolchain (which we'll also talk about shortly).
-3. Everything you'd need to build things on the host (which we won't talk about, but install it).
-4. A Rust toolchain for the target (which we also won't talk about).
+Start with a partial bundle. Generate a full one when the build host cannot
+have Clang or the target's system headers, such as macOS SDK or MSVC headers on
+Linux, and a machine of the target's kind is easy to reach after each pgrx
+upgrade.
 
-## Getting PostgreSQL headers for the target
-[getting-headers]: #getting-postgresql-headers-for-the-target
+## Why the bundle comes from the target
 
-To generate the bindings for `pgrx-pg-sys` we need the PostgreSQL headers. Unfortunately, a few of these headers get generated when Postgres is compiled and contain non-portable information, which means that we can't just use the headers for the version of postgres you have installed. You need to get the server headers from a build PostgreSQL done for the cross-compile target. The version of PostgreSQL *must* match.
+`pgrx-pg-sys` generates its Rust bindings and C macros from PostgreSQL's server
+headers, and compiles a small native support archive. All three depend on what
+PostgreSQL's own build recorded for one machine: `pg_config.h` holds configure's
+results, and other headers choose declaration shapes from them. PostgreSQL 15 to
+18, built for x86_64 with a run-time check for the POPCNT instruction, declare
+`pg_popcount32` as a pointer to a function, while an aarch64 server exports a
+function of that name. Bindings generated from the wrong headers would load that
+function's first instructions as a pointer and call the result.
 
-*Caveat: It is _critically important_ that you ensure the headers you get are for the correct version of Postgres. Failure to do so will _probably not_ be detected at build time, and will almost certainly result in an extension that fails _terribly_ at runtime. Do not mess this up!*
+Either kind of bundle takes the headers and `pg_config`'s values from the
+target's own PostgreSQL, so nothing is copied by hand or guessed. What remains
+for you to ensure is that the PostgreSQL there is the same build as the server
+that will load the extension: the same packages from the same distribution, or
+the same source build. pgrx cannot detect a different minor version or
+different configure options.
 
-To minimize the chance for compatibility issues: The headers should be produced by a PostgreSQL build as close as possible to the one which will actually use the cross-compiled extension. That means they should be built with the same configuration flags, and ideally for the same Linux distribution (yes, really[^distro]). You probably also need to try to ensure that glibc and linux kernel versions match what you use for the cross-compile toolchain in the next step (an exact match would be ideal, but it is difficult on anything other than Debian).
+## Collect a partial bundle
 
-[^distro]: Comments on PostgreSQL's mailing list [indicate](https://www.postgresql.org/message-id/1556.1486012839%40sss.pgh.pa.us) that they consider it fine if there are ABI differences between extensions built on (for example) Debian versus RHEL. In reality this seems unlikely as long as things like kernel and glibc versions are compatible (but don't blame me if that isn't true), but either way, it's an indication that you should go out of your way to ensure *everything* on the build machine and cross-compilation environment is *as similar as possible* to what it will be in the location where the extension will ultimately get installed.
+`tools/pgrx-collect-partial-bundle.sh`, in the pgrx repository, collects what
+must come from the target: PostgreSQL's server headers and what `pg_config`
+reports. Take the script from the tag of the pgrx release your extension uses,
+and copy it to the target.
 
-One additional warning is that while currently `pgrx` doesn't emit bindings for headers which include (transitively or otherwise) headers provided by third-party dependencies, those do exist (PostgreSQL has headers which transitively include in headers from ICU, and from LLVM's C API). At the moment we don't need them, but future versions of PG could change that, so be aware. If those headers become necessary, it's very likely that the failure would be at compile time rather than runtime, so this is *mostly* something that doesn't need to be handled yet (but might be necessary when dealing with patched versions of postgres).
+```sh
+sh pgrx-collect-partial-bundle.sh --target=aarch64-unknown-linux-gnu
+```
 
-### Where to get the headers
-[get-headers-options]: #where-to-get-the-headers
+The script needs `tar` and a POSIX shell; on Windows, run it in Git Bash. It is
+short enough to read before you run it. Every option is written `--name=value`.
 
-Anyway, there are a few ways you can go about getting these headers. This is not exhaustive, although some alternatives have good reasons for being left out (for example, attempting to cross-compile PostgreSQL itself to get headers is only a good idea if you're actually going to use that cross-compiled PostgreSQL):
+- **`--target=`.** The Rust target triple of that platform. A machine without Rust
+  cannot name its own, so you state it; the build that uses the bundle checks the
+  headers against it, as described under [What pgrx verifies](#what-pgrx-verifies).
+- **`--out-dir=`.** Where to write the file; without it, the current directory.
 
-1. If you built the version of PostgreSQL you're planning on using for the cross-compile target yourself (or a coworker you have access to did it), then use the headers from that build. They should be
+The other options say what `pg_config` reports. They combine, and each one in
+this list overrides the ones before it:
 
-    While you're at it, mark down the versions of glibc and the Linux kernel that they were built against, as that will be useful for figuring out the cross-compilation toolchain.
+- **`--pg-config=`.** A `pg_config` program to run. Given neither of the next
+  two, the script runs the first `pg_config` on `PATH`.
+- **`--pg-config-file=`.** A file holding what `pg_config` prints when run with
+  no arguments: a `NAME = value` line for each property.
+- **`--<property>=`.** One property, named as `pg_config`'s own option is, such
+  as `--pkglibdir=/usr/lib/postgresql/18/lib`.
 
-2. A simple approach that is unlikely to go wrong is to copy them off of an actual machine of that architecture running the same Postgres configuration you care about. This is a good option for cases like using [PL/Rust](https://github.com/tcdi/plrust)'s cross-compilation and replication support simultaneously, but it may not always be possible.
+The script copies the server headers from the directory that `INCLUDEDIR-SERVER`
+names. When they are somewhere else on the machine running the script, pass
+`--includedir-server=` with that directory.
 
-    Concretely, you want to use the headers from the folder displayed when you run `pg_config --includedir-server`. Make sure to keep track of the version output by `pg_config --version` (and make sure it matches what you expect).
+It writes `pgrx-pg18-aarch64-unknown-linux-gnu.partial.tar.gz` and prints the
+path. The file holds the Rust target, the `pg_config` lines, the server headers,
+and for Windows MSVC targets the public headers and `postgres.lib`.
 
-3. If you know that you're planning on using Postgres installed from a package repository, you can grab the headers from there. This is a good option if you're cross-compiling an extension on the same version of the same Linux distribution, and intend to use the same package repositories to install Postgres in both cases.
+The script stops only when it lacks what it needs to collect: the version that
+names the file, and the directories it copies. It checks nothing else.
+`cargo pgrx package --bundle` checks the bundle when it uses it, and names a
+value that is missing. It cannot tell that a value is wrong for the target: a
+mistaken `--pkglibdir=` produces a package laid out for a directory the server
+does not load from.
 
-    For example, on Debian something like `apt download postgresql-server-dev-$VERSION:arm64` (note that Debian uses `arm64` for `aarch64` targets, and `amd64` for `x86_64` targets) will produce a `postgresql-server-dev-$VERSION_..._arm64.deb` file in the current working directory, and extracting the headers from it (while out of scope of this guide) is hopefully straightforward. This requires that your distribution package binaries your chosen target architecture (`arm64` in the example above), which is not guaranteed (while Debian itself is quite solid about providing binaries for a several architectures, this is not true for every apt-based distribution).
+### When no `pg_config` can run
 
-    Similarly, the incantation on Fedora is something like `dnf download --forcearch aarch64 postgresql-server-devel`, which puts an a `.rpm` in the current working directory. RPM is somewhat more involved to extract (use `rpm2cpio` and `cpio` in conjunction), but entirely possible. Be very aware about the Postgres version these headers come from, since Fedora (for example) does not seem to have packages for multiple versions of PostgreSQL.
+A sysroot from Yocto or Buildroot holds the target's server headers, but its
+`pg_config` is built for the target and does not run on the machine that holds
+the sysroot. Run the script there and state the properties:
 
-And so on, that should give you ideas.
+```sh
+sh pgrx-collect-partial-bundle.sh \
+    --target=aarch64-unknown-linux-gnu \
+    --version='PostgreSQL 18.1' \
+    --includedir-server="$SYSROOT/usr/include/postgresql/server" \
+    --pkglibdir=/usr/lib/postgresql \
+    --sharedir=/usr/share/postgresql \
+    --cppflags=-D_GNU_SOURCE \
+    --cflags='-O2 -fwrapv -fno-strict-aliasing'
+```
 
-Some dubious advice: In practice, it's possible that small differences (using a different distro's package, or using PG that was configured slightly differently) will not matter much for your extension. In some cases, it's even possible that using headers which were configured for a different architecture is won't cause issues for you -- it may even be the right choice in some situations (for example, if production builds aren't cross compiled, so the mismatch only exists during development I'd be included to say it's only a problem if it causes one).
+| Property | What to give |
+| --- | --- |
+| `--version=` | `PostgreSQL` and the version, as `pg_config --version` prints it |
+| `--includedir-server=` | the directory holding `pg_config.h`, on the machine running the script |
+| `--pkglibdir=` | where the target's server loads extension libraries from, as a path on the target |
+| `--sharedir=` | the directory on the target whose `extension` directory holds control and SQL files |
+| `--cppflags=` | the preprocessor flags PostgreSQL was built with; give `--cppflags=` if there were none |
+| `--cflags=` | the compiler flags PostgreSQL was built with; optional |
+| `--pkgincludedir=`, `--libdir=` | for Windows MSVC targets, the public headers and the directory holding `postgres.lib`, on the machine running the script |
 
-That said, you should be well-aware of the risk when deviating from this, and I would try to get it right for anything you're going to use in production.
+If the target can run `pg_config` but the script has to run elsewhere, save
+`pg_config`'s output on the target and pass the file, with the headers'
+directory on this machine:
 
-## Getting a cross-compilation toolchain
-[get-toolchain]: #getting-a-cross-compilation-toolchain
+```sh
+sh pgrx-collect-partial-bundle.sh \
+    --target=aarch64-unknown-linux-gnu \
+    --pg-config-file=pg_config.txt \
+    --includedir-server="$SYSROOT/usr/include/postgresql/server"
+```
 
-First off, if you're on Debian (and probably other `apt`-using distributions) this should be pretty easy -- just `sudo apt install crossbuild-essential-arm64` if you want to cross-compile *to* aarch64 (*from* x86_64), and `sudo apt install crossbuild-essential-amd64` if you want to cross-compile *to* x86_64 (*from* aarch64). If that's you, you're done with this step, and can move on to the next section.
+### What the build host needs
 
-Otherwise, you're going to have to do this the hard way, which means providing a cross-compile toolchain. Unfortunately, there are some extra wrinkles, as we need bindings generated to be as identical as possible to the the ones that will be generated in non-cross settings.
+Nothing in a partial bundle is generated, so it does not depend on the pgrx
+version or the `cshim` feature. Collect it once for a PostgreSQL installation and
+keep using it across pgrx upgrades.
 
-In particular, this means you should try to ensure that the version of glibc and the linux headers for the cross-compilation toolchain are... reasonably close to reality.
+The build host does the generating, so it needs the Clang toolchain described
+under [Clang, LLVM and system headers](#clang-llvm-and-system-headers) and the
+target's system headers, which usually come with the cross toolchain's sysroot.
+Point
+Clang at them with `BINDGEN_EXTRA_CLANG_ARGS_<target>`, for example
+`--sysroot=/path/to/sysroot`. Those system headers are the one input that does
+not come from the target: they must be for the same C library and architecture.
+pgrx refuses headers whose recorded sizes and alignments disagree with the
+compiler, but it cannot prove the two C libraries are the same.
 
-FIXME finish rewriting the rest of this
+## Generate a full bundle
 
-# Distributions
+A full bundle also carries what `pgrx-pg-sys` generates, made on the target
+itself with the platform's own system headers and a native compile. The build
+host then needs no Clang and none of the target's system headers. In exchange,
+the target needs what any pgrx build needs: Rust, Clang and `libclang`, a
+PostgreSQL installation with its server headers, and your extension's source.
 
-Unfortunately, the cross-compilation process is quite distribution specific. We'll cover two cases:
+```sh
+cargo pgrx package --bundle-generate --pg-config /usr/lib/postgresql/18/bin/pg_config
+```
 
-1. Debian-based distributions, where this is not that bad.
-2. Distributions where userspace cross-compilation is not directly supported (such as the Fedora-family). This is much more difficult, so if you have a choice you should not go this route.
+- **PostgreSQL.** `--pg-config` selects it; without it, the first `pg_config` on
+  `PATH`. Neither `cargo pgrx init` nor a pgrx configuration file is needed.
+- **Output.** The file goes in Cargo's target directory, or in `--out-dir`. It
+  is named for the pgrx version, the PostgreSQL major version and the platform,
+  such as `pgrx-0.20.0-pg18-aarch64-unknown-linux-gnu.tar.gz`.
+- **What runs.** The command checks your extension with `cargo check`, so that
+  `pgrx-pg-sys` generates with your extension's exact pgrx version and features.
+  It does not build your extension or stage a package.
+- **Where to run it.** The target platform does not have to be hardware. A
+  container of the target architecture with the distribution's PostgreSQL
+  packages installed, or a CI runner of that platform, generates the same
+  bundle. macOS and Windows targets need a machine or runner of that kind.
+
+A full bundle holds:
+
+- `bundle.json`: the Rust target, the pgrx version, and the version, `pkglibdir`
+  and `sharedir` that `pg_config` printed;
+- `target-info/`: the raw bindings, the generated C macro tree, the compiler
+  profile report, and the native support archive with its sources, listed in a
+  manifest with a SHA-256 and length for every file;
+- `lib/postgres.lib`, for Windows MSVC targets, whose extensions link against it.
+
+A full bundle does not depend on your extension's code. It is valid for one Rust
+target, one PostgreSQL major version, one pgrx version and one setting of the
+`cshim` feature. Generate it once after each pgrx upgrade, and every release of
+every extension on that pgrx version can be packaged from it. cargo-pgrx
+refuses a bundle that another pgrx version generated, and says which one did.
+Development builds of pgrx must also be the same source revision. Anyone
+packaging for the same PostgreSQL can share one, but it contains compiled code
+that is linked into the extension, so take it only from a build you trust.
+
+## Package from a bundle
+
+The build host needs the Rust standard library for the target and a linker for
+it, as described under [Cross toolchains](#cross-toolchains). It needs no
+PostgreSQL, no `pg_config`, and no `cargo pgrx init`. With a full bundle it
+needs no server headers and no Clang either.
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+cargo pgrx package --bundle pgrx-pg18-aarch64-unknown-linux-gnu.partial.tar.gz
+```
+
+`--bundle` takes either kind of bundle. The bundle supplies the target and its
+PostgreSQL, so `--bundle` cannot be combined with `--pg-config`. The extension
+is staged for the directories the target's `pg_config` reported. Windows
+packages always stage into `lib` and `share/extension`, and Linux targets can
+also produce
+[RPM and DEB packages](../../../../cargo-pgrx/README.md#building-rpm-and-deb-packages).
+cargo-pgrx reads the generated SQL out of the built library without loading it,
+so no target code runs on the build host.
+
+Before the build uses anything from a full bundle, it checks every file against
+the bundle's manifest and refuses a bundle with a changed, missing or extra
+file, a link, or a file over 128 MiB (512 MiB and 8192 entries in all). It also
+refuses a bundle made for another Rust target, PostgreSQL major version, pgrx
+version or `cshim` setting.
+
+cargo-pgrx unpacks a bundle into `pgrx-bundle/<file name>/` in Cargo's target
+directory and reuses that directory while the file is unchanged, so a second
+package from the same bundle rebuilds nothing.
+
+## What pgrx verifies
+
+Every build that generates from PostgreSQL's headers, including the one that
+generates a full bundle, first compares the server headers with the Clang target and
+refuses headers that do not describe it:
+
+- **Machine.** `PG_VERSION_STR` in `pg_config.h` names the machine configure or
+  meson built for, such as `on x86_64-pc-linux-gnu` or `on aarch64-darwin`. Its
+  architecture and operating system must match the Clang target. Its C library
+  and ARM float ABI must match too when it names them, as autoconf's GNU and
+  musl triples such as `x86_64-pc-linux-gnu` and `arm-unknown-linux-gnueabihf`
+  do; meson's `<cpu>-<system>` spelling and Windows builds, MinGW's
+  `x86_64-w64-mingw32` or MSVC, name neither. meson records DragonFly
+  as `netbsd` and Android as `linux`, so those spellings also match those
+  systems. A machine that pgrx does not recognize is accepted only when the
+  target has the build host's architecture and operating system.
+- **macOS slices.** A universal macOS installation such as Postgres.app is
+  configured once with `-arch arm64 -arch x86_64` in its CFLAGS and compiles
+  every slice from the same headers, while `PG_VERSION_STR` names only the
+  machine configure ran on. For an installation's own macOS headers, the
+  `-arch` values decide the architecture: the target's must be one of them.
+  The `-arch` flags themselves stay out of the profile, because Clang cannot
+  preprocess for two slices at once and Cargo's target selects the slice; the
+  report lists them under `cflags_dropped`.
+- **Layout.** One parse with the target compiler compares the sizes, alignments,
+  `MAXIMUM_ALIGNOF`, byte order and 64-bit integer flags recorded in
+  `pg_config.h` with the target, and `PG_MAJORVERSION_NUM` with the selected
+  `pgNN` feature. The error lists every disagreement.
+
+Both checks are needed. x86_64 and aarch64 Linux share every layout fact, so
+x86_64 headers pass the layout check for an aarch64 target and fail the machine
+check. x86_64 headers pass the machine check for the x32 target
+`x86_64-unknown-linux-gnux32` and fail the layout check.
+
+Headers configured for another machine are refused even when every layout fact
+agrees. `pg_config.h` records configure's results for one machine, and other
+headers choose declaration shapes from them. PostgreSQL 15 to 18, built for
+x86_64 with a run-time check for the POPCNT instruction, declare `pg_popcount32`
+in `port/pg_bitutils.h` as a pointer to a function. An aarch64 server exports a
+function of that name instead. Rust bindings generated from the x86_64 headers
+would load that function's first instructions as a pointer and call the result.
+The layout check cannot see this kind of difference, so the machine check is the
+only evidence against it. A refused build reports, for example:
+
+```text
+PostgreSQL headers do not describe the inspected C target: pg_config.h was configured for x86_64-pc-linux-gnu (PG_VERSION_STR), but Clang targets aarch64-unknown-linux-gnu
+```
+
+The error chain also names the PostgreSQL version, the Cargo target, the server
+header directory and the metadata source, and says what to do. From a partial
+bundle, for example:
+
+```text
+these server headers do not describe aarch64-unknown-linux-gnu; collect the partial bundle again from the server headers of a PostgreSQL 18 built for aarch64-unknown-linux-gnu
+```
+
+The checks do not prove that the headers came from the deployed server. These
+remain trusted:
+
+- the minor version and the packaging of the headers;
+- instruction set options the server's build chose within one architecture,
+  such as `USE_SVE_POPCNT_WITH_RUNTIME_CHECK`, which changes how PostgreSQL 18
+  and later declare `pg_popcount_optimized` on aarch64, or the `USE_AVX512_*`
+  options on x86_64;
+- the C library and ARM float ABI, when `PG_VERSION_STR` does not name them,
+  as with meson and Windows builds;
+- C library feature macros (`HAVE_*`) within one C library family;
+- build options such as `BLCKSZ`, `NAMEDATALEN` and `USE_ASSERT_CHECKING`.
+
+Make the bundle from the same PostgreSQL build as the server that will load the
+extension.
+
+## Clang, LLVM and system headers
+
+This applies wherever `pgrx-pg-sys` generates from headers. For a cross build
+that is the build host that uses a partial bundle, or the machine that generates
+a full one. A build from a full bundle runs no Clang.
+
+The `pgrx-pg-sys` build script runs Clang itself to find system headers, for
+header inspection and for its native support archive, rather than through the
+`cc` crate.
+
+- **Driver.** Its major version must match `libclang`. pgrx uses `CLANG_PATH`
+  when it is set; otherwise it uses the first match among the `CLANG` recorded
+  by a `pg_config` program's `--configure` output, the `clang` installed with
+  `libclang`, and `clang-<major>` or `clang` on `PATH`.
+- **Configuration files.** Clang 16 and later load default configuration
+  files: `<triple>-clang.cfg` for the target or, without one, `<triple>.cfg`
+  together with `clang.cfg`, which applies to every target. Some distributions
+  install them; Gentoo, for example, installs `clang.cfg`. Their
+  options would apply to the driver but appear in no recorded profile, so pgrx
+  refuses a driver that reports `Configuration file:`. Set
+  `CLANG_NO_DEFAULT_CONFIG=1`, or add `--no-default-config` to
+  `BINDGEN_EXTRA_CLANG_ARGS`, to build without them.
+- **Target arguments.** pgrx passes `--target=<Cargo target>` unless the
+  arguments already name a target, followed by
+  `BINDGEN_EXTRA_CLANG_ARGS_<target>` or, if that is unset,
+  `BINDGEN_EXTRA_CLANG_ARGS`. The target suffix can be hyphenated or
+  underscored. The same arguments reach bindgen, header inspection, include
+  path detection and native compilation. Use them to name the target's sysroot
+  (`--sysroot=...`), or its headers and GCC installation (`-isystem` and
+  `-ccc-gcc-name`), when Clang cannot find them.
+- **System headers.** pgrx asks the same Clang driver for its system include
+  directories with the arguments of the inspected profile without their `-I`
+  options: the target arguments above, the applied CFLAGS and PostgreSQL's
+  CPPFLAGS. A `--sysroot` or `-isysroot` in any of them, such as the SDK that
+  PostgreSQL's macOS build records in CPPFLAGS, selects the search list, so
+  system headers come from the target's sysroot rather than the host's or the
+  driver's default SDK. Bindgen and header inspection both receive those
+  directories as system directories, searched after every `-I` directory as
+  the driver searches them, and the build fails if inspection then selects a
+  different driver. The report records the query under `include_detection`.
+- **Archiver.** pgrx uses `llvm-ar-<major>` beside a `clang-<major>` driver,
+  then `llvm-ar` beside the driver, then `llvm-ar` beside the driver's resolved
+  path, such as Debian's `/usr/lib/llvm-<major>/bin`. On Debian, install the
+  `llvm-<major>` package that matches `clang-<major>`; `/usr/bin/llvm-ar`
+  belongs to the distribution's default LLVM release. Without an LLVM archiver
+  pgrx uses the system `ar`, which may write an archive without a symbol index
+  for another machine's objects. The link can then fail.
+- **`cc` variables.** `CC_<target>`, `AR_<target>`, `CXX_<target>` and
+  `CROSS_COMPILE` do not affect `pgrx-pg-sys`'s native support. Other crates
+  that compile C with the `cc` crate still read them.
+
+The `cshim` feature needs nothing extra. The same Clang compiles the C shim into
+the native support archive with the arguments above.
+
+# Cross toolchains
+
+Rust needs the target's standard library and a linker that can produce the
+target's libraries. This is ordinary Rust cross compiling; pgrx adds nothing to
+it. Other crates in your build that compile C or C++ may need more.
+
+pgrx's nightly workflow packages its examples from full bundles on the routes
+below. Each needs `rustup target add <target>` and the linker shown.
+
+| Build host → target | Linker |
+| --- | --- |
+| Linux → Linux, another architecture | the distribution's cross GCC, as under [Debian](#debian) |
+| macOS → Linux | a Linux GCC cross toolchain |
+| Linux → macOS | [osxcross](https://github.com/tpoechtrager/osxcross) and a macOS SDK |
+| Linux → Windows MSVC | [cargo-xwin](https://github.com/rust-cross/cargo-xwin) and LLVM |
+| Windows → Linux | [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and [Zig](https://ziglang.org) |
+
+## macOS to Linux
+
+Install a GCC cross toolchain for the target, such as one of the Homebrew
+formulae in `messense/macos-cross-toolchains`, and tell Cargo to link with it:
+
+```sh
+brew install messense/macos-cross-toolchains/x86_64-unknown-linux-gnu
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
+cargo pgrx package --bundle pgrx-pg18-x86_64-unknown-linux-gnu.tar.gz
+```
+
+## Linux to macOS
+
+Build osxcross with a macOS SDK, following its instructions, and name its Clang
+as the linker. Apple's license for the SDK applies.
+
+```sh
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/path/to/osxcross/bin/oa64-clang
+export MACOSX_DEPLOYMENT_TARGET=11.0
+cargo pgrx package --bundle pgrx-pg18-aarch64-apple-darwin.tar.gz
+```
+
+## Linux to Windows MSVC
+
+cargo-xwin downloads Microsoft's C runtime and Windows SDK, and prints the
+variables that make Cargo link with LLVM's `lld-link` against them. Install
+LLVM (`clang`, `lld` and `llvm`) first.
+
+```sh
+cargo install --locked cargo-xwin
+eval "$(cargo xwin env --target x86_64-pc-windows-msvc)"
+cargo pgrx package --bundle pgrx-pg18-x86_64-pc-windows-msvc.tar.gz
+```
+
+The Windows import library that extensions link against comes from the bundle.
+
+## Windows to Linux
+
+cargo-zigbuild links with Zig, which carries the C libraries for Linux targets.
+It has to run in place of Cargo itself, and `cargo pgrx` always sees `CARGO`
+naming Cargo, so run the `cargo-pgrx` program directly with `CARGO` naming a
+small script. The script clears `CARGO`, which cargo-zigbuild would otherwise
+run, and passes its arguments on:
+
+```bat
+@echo off
+set CARGO=
+cargo-zigbuild %*
+```
+
+```sh
+CARGO='C:\path\to\cargo-for-linux.cmd' cargo-pgrx pgrx package --bundle pgrx-pg18-x86_64-unknown-linux-gnu.tar.gz
+```
 
 ## Debian
 
-Of the mainstream distributions (that is, excluding things like NixOS which apparently are designed to make this easy) the easiest path available is likely to be on Debian-family systems. This is for two reasons:
+Debian-family systems make Linux-to-Linux cross builds easy: the cross tools
+install from one package, and the cross sysroot is the normal root.
 
-1. The cross compilation tools can be installed via an easy package like `crossbuild-essential-arm64` (when targeting `aarch64`) or `crossbuild-essential-amd64` (when targeting `x86_64`)
-
-2. The cross compilation sysroot is the same as the normal sysroot -- they're both `/`.
-
-3. Many tools in the Rust ecosystem (the `bindgen` and `cc` crates) know where many things are located, out of the box.
-
-And a few other aspects which are less critical (if you get the tools on Debian 11, then you know they'll run on any machine has a Debian 11 install -- no need to worry about glibc versions, for example).
-
-### The Steps
-
-On the steps on Debian-family are as follows:
-
-1. Set up everything you'd need to perform non-cross builds.
-
-2. Install a Rust toolchain for the target:
+1. Install a Rust toolchain for the target:
     - *`target=aarch64`*: `rustup target add aarch64-unknown-linux-gnu`.
     - *`target=x86_64`*: `rustup target add x86_64-unknown-linux-gnu`.
 
-3. Install the `crossbuild-essential-<arch>` package for the architecture you are targeting
+2. Install the `crossbuild-essential-<arch>` package for the architecture you are targeting:
     - *`target=aarch64`*: `sudo apt install crossbuild-essential-arm64`.
     - *`target=x86_64`*: `sudo apt install crossbuild-essential-amd64`.
 
-4. Set some relevant environment vars:
+3. Tell Cargo which linker to use:
     - *`target=aarch64`*: `export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc`.
     - *`target=x86_64 `*: `export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc`.
 
-    Note: It's also possible to set these in your `.cargo/config.toml`, but note that they're distribution-specific (and on other distros, potentially machine-specific), so I would recommend against checking them into version control.
+    It's also possible to set these in your `.cargo/config.toml`, but they're distribution-specific (and on other distros, potentially machine-specific), so I would recommend against checking them into version control.
     ```toml
     # Replace `<arch>` with the target arch.
-    [target.<arch>-linux-gnu-gcc]
+    [target.<arch>-unknown-linux-gnu]
     linker = "<arch>-linux-gnu-gcc"
     ```
 
-5. Build your extension.
-    - *`target=aarch64`*: `cargo build --target=aarch64-unknown-linux-gnu --release`.
-    - *`target=x86_64 `*: `cargo build --target=x86_64-unknown-linux-gnu --release`.
+4. Package your extension with the bundle for that target:
 
-This will produce a `.so` in `./target/<target>/release/lib$yourext.so`, which you can use.
+    ```sh
+    cargo pgrx package --bundle pgrx-pg18-aarch64-unknown-linux-gnu.tar.gz
+    ```
 
-> *TODO: this seems like it is not quite complete -- we may need things like this (when targeting `aarch64` from `x86_64`)? Needs some slightly further investigation for _why_, though, since most of this should be auto-detected (notably the target and isystem paths...)*
->
-> ```sh
-> export BINDGEN_EXTRA_CLANG_ARGS_aarch64-unknown-linux-gnu="-target aarch64-unknown-linux-gnu -isystem /usr/aarch64-linux-gnu/include/ -ccc-gcc-name aarch64-linux-gnu-gcc"
-> ```
+This stages the extension's library, control file and SQL under `./target/<target>/release/<extension>-pg18/`, laid out for the target's directories.
 
-# Other Distributions
+With a partial bundle, also install Clang and point it at the target's C library headers before step 4. `-isystem` adds the headers that `crossbuild-essential-<arch>` installs, and `-ccc-gcc-name` names the cross GCC for the Clang driver:
+
+- `sudo apt install clang llvm libclang-dev`
+- *`target=aarch64`*: `export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="-isystem /usr/aarch64-linux-gnu/include/ -ccc-gcc-name aarch64-linux-gnu-gcc"`.
+- *`target=x86_64`*: `export BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_gnu="-isystem /usr/x86_64-linux-gnu/include/ -ccc-gcc-name x86_64-linux-gnu-gcc"`.
+
+## Other distributions
 
 *Note: these steps are still somewhat experimental, and may be missing some pieces.*
 
-The first few steps are the same as under debian.
+Install a Rust toolchain for the target, as under Debian. After this you need a cross compilation toolchain, which can be challenging.
 
-1. Set up everything you'd need to perform non-cross builds.
-
-2. Install a Rust toolchain for the target:
-    - *`target=aarch64`*: `rustup target add aarch64-unknown-linux-gnu`.
-    - *`target=x86_64`*: `rustup target add x86_64-unknown-linux-gnu`.
-
-After this you need a cross compilation toolchain, which can be challenging.
-
-## Get a cross-compilation toolchain
+### Get a cross-compilation toolchain
 
 To cross compile, you need a toolchain. This is basically two parts:
 
@@ -171,23 +503,18 @@ If you can't find one with an old enough version of glibc, try to get as close a
 
 Anyway, once you have one of these you may need to put it somewhere specific -- not all of them are relocatable (the ones from `toolchains.bootlin.com` above are, however). An easy way to do this is by running `bin/aarch64-linux-gcc --print-sysroot`, and seeing if it prints the a path inside it's directory. If not, you may have to move things around so that the answer it gives is correct.
 
-## Use the cross compilation toolchain
+### Use the cross compilation toolchain
 
-Continuing from above, I will assume (without loss of generality) that you're targeting aarch64, have a toolchain directory at `$toolchain_dir` and your sysroot is at `$sysroot_dir` -- try `$toolchain_dir/bin/aarch64-linux-gnu-gcc --print-sysroot`.
-
-Anyway, set
+Continuing from above, I will assume (without loss of generality) that you're targeting aarch64 and have a toolchain directory at `$toolchain_dir`. Set
 
 - `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$toolchain_dir/bin/aarch64-linux-gnu-gcc`
-- `BINDGEN_EXTRA_CLANG_ARGS_aarch64-unknown-linux-gnu=--sysroot=\"$sysroot_dir\"`
 
-You may also need:
+and package with the bundle for that target, as in step 4 above.
+
+Other crates in your build that compile C or C++ with the `cc` crate may also need these; `pgrx-pg-sys` does not use them when it builds from a bundle:
 - `CC_aarch64_unknown_linux_gnu=$toolchain_dir/bin/aarch64-linux-gnu-gcc`
 - `AR_aarch64_unknown_linux_gnu=$toolchain_dir/bin/aarch64-linux-gnu-ar`
 - `CXX_aarch64_unknown_linux_gnu=$toolchain_dir/bin/aarch64-linux-gnu-g++`
 - `LD_aarch64_unknown_linux_gnu=$toolchain_dir/bin/aarch64-linux-gnu-ld`
 
-And sometimes you may need to add `$toolchain_dir/bin` to path and set `CROSS_COMPILE=aarch64-linux-gnu-` can help. Sadly, this can break things depending on what's in your toolchain's path, or if you have a tool which doesn't check if it's actually a cross-compile before looking at the `CROSS_COMPILE` var.
-
-TODO(thom): that's sometimes enough to complete a build but this is very WIP.
-
-TODO(thom): flags to make the cshim build.
+For those crates, adding `$toolchain_dir/bin` to `PATH` and setting `CROSS_COMPILE=aarch64-linux-gnu-` can sometimes help. Sadly, this can break things depending on what's in your toolchain's path, or if you have a tool which doesn't check if it's actually a cross-compile before looking at the `CROSS_COMPILE` var.

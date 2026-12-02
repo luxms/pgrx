@@ -10,19 +10,18 @@
  
 [package]
 name = "pgrx-sql-entity-graph"
-version = "0.15.0"
-authors = ["PgCentral Foundation, Inc. <contact@pgcentral.org>"]
-license = "MIT"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Sql Entity Graph for `pgrx`"
-homepage = "https://github.com/pgcentralfoundation/pgrx/"
-repository = "https://github.com/pgcentralfoundation/pgrx/"
+repository.workspace = true
 documentation = "https://docs.rs/pgrx-sql-entity-graph"
 readme = "README.md"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 include = ["src/**/*", "README.md"]
 
 [features]
-syntax-highlighting = ["dep:syntect", "dep:owo-colors"]
 no-schema-generation = []
 
 [dependencies]
@@ -32,14 +31,6 @@ quote.workspace = true
 syn.workspace = true
 thiserror.workspace = true
 
-convert_case = "0.8.0"
-petgraph = "0.8.1"
-unescape = "0.1.0" # for escaped-character-handling
-
-# colorized sql output
-owo-colors = { optional = true, workspace = true }
-syntect = { version = "5.2.0", default-features = false, features = ["default-fancy"], optional = true }
-
 [lints.clippy]
-assigning-clones = "allow" # wrong diagnosis and wrong suggestions
-too-many-arguments = "allow" # I argue with myself all the time
+assigning_clones = "allow" # wrong diagnosis and wrong suggestions
+too_many_arguments = "allow" # I argue with myself all the time

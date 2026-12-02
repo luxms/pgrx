@@ -10,10 +10,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 //! Helper implementations for returning sets and tables from `#[pg_extern]`-style functions
 
+use crate::datum::geo::{Path, Polygon};
 use crate::datum::{
     AnyArray, AnyElement, AnyNumeric, Date, FromDatum, Inet, Internal, Interval, IntoDatum, Json,
-    JsonB, Numeric, PgVarlena, Time, TimeWithTimeZone, Timestamp, TimestampWithTimeZone,
-    UnboxDatum, Uuid,
+    JsonB, Numeric, PgVarlena, Time, TimeWithTimeZone, Timestamp, TimestampWithTimeZone, TsQuery,
+    TsQueryBuf, TsVector, TsVectorBuf, UnboxDatum, Uuid,
 };
 use crate::datum::{BorrowDatum, Datum};
 use crate::datum::{Range, RangeSubType};
@@ -60,6 +61,9 @@ static VIRTUAL_ARGUMENT: ReadOnly<pg_sys::NullableDatum> =
 /// This trait is exposed to external code so macro-generated wrapper fn may expand to calls to it.
 /// The number of invariants implementers must uphold is unlikely to be adequately documented.
 /// Prefer to use ArgAbi as a trait bound instead of implementing it, or even calling it, yourself.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed into a Postgres function as a Datum"
+)]
 pub unsafe trait ArgAbi<'fcx>: Sized {
     /// Unbox an argument with a matching type.
     ///
@@ -88,7 +92,7 @@ pub unsafe trait ArgAbi<'fcx>: Sized {
         }
     }
 
-    /// "Is this a virtual arg?"
+    /// Virtual args do not affect Datum arg iteration
     fn is_virtual_arg() -> bool {
         false
     }
@@ -265,7 +269,9 @@ argue_from_datum! { 'fcx; i8, i16, i32, i64, f32, f64, bool, char, String, Vec<u
 argue_from_datum! { 'fcx; Date, Interval, Time, TimeWithTimeZone, Timestamp, TimestampWithTimeZone }
 argue_from_datum! { 'fcx; AnyArray, AnyElement, AnyNumeric }
 argue_from_datum! { 'fcx; Inet, Internal, Json, JsonB, Uuid, PgRelation }
-argue_from_datum! { 'fcx; pg_sys::BOX, pg_sys::ItemPointerData, pg_sys::Oid, pg_sys::Point, pg_sys::TransactionId }
+argue_from_datum! { 'fcx; pg_sys::BOX, pg_sys::CIRCLE, pg_sys::LINE, pg_sys::LSEG, pg_sys::ItemPointerData, pg_sys::Oid, pg_sys::Point, pg_sys::TransactionId }
+argue_from_datum! { 'fcx; Path, Polygon }
+argue_from_datum! { 'fcx; TsVectorBuf, TsQueryBuf }
 // We could use the upcoming impl of ArgAbi for `&'fcx T where T: ?Sized + BorrowDatum`
 // to support these types by implementing BorrowDatum for them also, but we reject this.
 // It would greatly complicate other users of BorrowDatum like FlatArray, which want all impls
@@ -367,9 +373,6 @@ pub unsafe trait RetAbi: Sized {
         let fcinfo = fcinfo.0;
         unsafe { Self::ret_from_fcinfo_fcx(fcinfo) }
     }
-
-    /// must be called with a valid fcinfo
-    unsafe fn finish_call_fcinfo(_fcinfo: pg_sys::FunctionCallInfo) {}
 }
 
 /// Simplified variant of *RetAbi*.
@@ -378,6 +381,10 @@ pub unsafe trait RetAbi: Sized {
 /// Postgres functions, pgrx uses a very complicated trait, RetAbi. In practice, however, most
 /// types do not need to think about its many sharp-edged cases. Instead, they should implement
 /// this simplified trait, BoxRet. A blanket impl of RetAbi for BoxRet takes care of the rest.
+#[diagnostic::on_unimplemented(
+    message = "{Self} cannot be returned from a Postgres function as a Datum",
+    note = "implement BoxRet instead if possible"
+)]
 pub unsafe trait BoxRet: Sized {
     /// # Safety
     /// You have to actually return the resulting Datum to the function.
@@ -412,7 +419,6 @@ where
     unsafe fn ret_from_fcinfo_fcx(_fcinfo: pg_sys::FunctionCallInfo) -> Self::Ret {
         unimplemented!()
     }
-    unsafe fn finish_call_fcinfo(_fcinfo: pg_sys::FunctionCallInfo) {}
 }
 
 /// Control flow for RetAbi
@@ -483,17 +489,16 @@ where
     unsafe fn ret_from_fcinfo_fcx(fcinfo: pg_sys::FunctionCallInfo) -> Self::Ret {
         unsafe { T::ret_from_fcinfo_fcx(fcinfo) }
     }
-
-    unsafe fn finish_call_fcinfo(fcinfo: pg_sys::FunctionCallInfo) {
-        unsafe { T::finish_call_fcinfo(fcinfo) }
-    }
 }
 
 macro_rules! return_packaging_for_primitives {
     ($($scalar:ty),*) => {
         $(  unsafe impl BoxRet for $scalar {
                 unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-                    unsafe { fcinfo.return_raw_datum($crate::pg_sys::Datum::from(self)) }
+                    // SAFETY: IntoDatum encodes this non-null scalar in its declared SQL
+                    // representation. It retains no borrowed data, and fcinfo exclusively
+                    // owns the live call frame used to package the result lifetime.
+                    unsafe { fcinfo.return_raw_datum(self.into_datum().expect("primitive datum is non-null")) }
                 }
             }
         )*
@@ -510,39 +515,20 @@ unsafe impl BoxRet for () {
 
 unsafe impl BoxRet for f32 {
     unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        unsafe { fcinfo.return_raw_datum(self.to_bits().into()) }
+        // SAFETY: IntoDatum supplies the canonical non-null float4 representation,
+        // without a borrowed payload; fcinfo exclusively owns the live result frame.
+        unsafe {
+            fcinfo.return_raw_datum(self.into_datum().expect("floating-point datum is non-null"))
+        }
     }
 }
 
 unsafe impl BoxRet for f64 {
     unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        unsafe { fcinfo.return_raw_datum(self.to_bits().into()) }
-    }
-}
-
-unsafe impl BoxRet for &[u8] {
-    unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
-        }
-    }
-}
-
-unsafe impl BoxRet for &str {
-    unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
-        }
-    }
-}
-
-unsafe impl BoxRet for &CStr {
-    unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
+        // SAFETY: IntoDatum supplies the canonical non-null float8 representation,
+        // without a borrowed payload; fcinfo exclusively owns the live result frame.
+        unsafe {
+            fcinfo.return_raw_datum(self.into_datum().expect("floating-point datum is non-null"))
         }
     }
 }
@@ -551,28 +537,25 @@ macro_rules! impl_repackage_into_datum {
     ($($boxable:ty),*) => {
         $(  unsafe impl BoxRet for $boxable {
                 unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-                    match self.into_datum() {
-                        Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-                        None => fcinfo.return_null(),
-                    }
+                    unsafe { fcinfo.return_optional_datum(self.into_datum()) }
                 }
           })*
     };
 }
 
 impl_repackage_into_datum! {
+    &[u8], &str, &CStr,
     String, CString, Vec<u8>, char,
     Json, JsonB, Inet, Uuid, AnyNumeric, AnyArray, AnyElement, Internal,
     Date, Interval, Time, TimeWithTimeZone, Timestamp, TimestampWithTimeZone,
-    pg_sys::BOX, pg_sys::ItemPointerData, pg_sys::Oid, pg_sys::Point, pg_sys::TransactionId
+    pg_sys::BOX, pg_sys::CIRCLE, pg_sys::LINE, pg_sys::LSEG,
+    pg_sys::ItemPointerData, pg_sys::Oid, pg_sys::Point, pg_sys::TransactionId,
+    Path, Polygon, TsVectorBuf, TsQueryBuf, &TsVector, &TsQuery
 }
 
 unsafe impl<const P: u32, const S: u32> BoxRet for Numeric<P, S> {
     unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
-        }
+        unsafe { fcinfo.return_optional_datum(self.into_datum()) }
     }
 }
 
@@ -581,10 +564,7 @@ where
     T: IntoDatum + RangeSubType,
 {
     unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
-        }
+        unsafe { fcinfo.return_optional_datum(self.into_datum()) }
     }
 }
 
@@ -593,31 +573,22 @@ where
     T: IntoDatum,
 {
     unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
-        }
+        unsafe { fcinfo.return_optional_datum(self.into_datum()) }
     }
 }
 
 unsafe impl<T: Copy> BoxRet for PgVarlena<T> {
     unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
-        }
+        unsafe { fcinfo.return_optional_datum(self.into_datum()) }
     }
 }
 
-unsafe impl<A> BoxRet for PgHeapTuple<'_, A>
+unsafe impl<'mcx, A> BoxRet for PgHeapTuple<'mcx, A>
 where
     A: WhoAllocated,
 {
     unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
-        }
+        unsafe { fcinfo.return_optional_datum(self.into_datum()) }
     }
 }
 
@@ -626,10 +597,7 @@ where
     A: WhoAllocated,
 {
     unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self.into_datum() {
-            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
-            None => fcinfo.return_null(),
-        }
+        unsafe { fcinfo.return_optional_datum(self.into_datum()) }
     }
 }
 
@@ -692,6 +660,8 @@ impl<'fcx> FcInfo<'fcx> {
     /// Modifies the function call's return to be null
     ///
     /// Returns a null-pointer Datum for use as the calling function's return value.
+    /// This adapter retains the call lifetime required by BoxRet while its caller packages
+    /// the final return; the C return macro exits immediately with an unbounded raw Datum.
     ///
     /// If this flag is set, regardless of what your function actually returns,
     /// Postgres will presume it is null and discard it. This means that, if you call this
@@ -710,7 +680,8 @@ impl<'fcx> FcInfo<'fcx> {
     /// ```
     #[inline]
     pub fn return_null(&mut self) -> Datum<'fcx> {
-        // SAFETY: returning null is always safe
+        // SAFETY: FcInfo::from_ptr establishes live writable call storage. A null result
+        // contains no borrowed payload and is valid for the call lifetime.
         unsafe { *self.set_return_is_null() = true };
         Datum::null()
     }
@@ -737,14 +708,28 @@ impl<'fcx> FcInfo<'fcx> {
         }
     }
 
+    /// Return an optional raw Datum: the Datum if `Some`, SQL null if `None`.
+    ///
+    /// Convenience for the ubiquitous "repackage an `IntoDatum` result" pattern.
+    ///
+    /// # Safety
+    /// Same as [`FcInfo::return_raw_datum`] for the `Some` case; the `None` case is always safe.
+    #[inline]
+    pub unsafe fn return_optional_datum(&mut self, datum: Option<pg_sys::Datum>) -> Datum<'fcx> {
+        match datum {
+            Some(datum) => unsafe { self.return_raw_datum(datum) },
+            None => self.return_null(),
+        }
+    }
+
     /// Get the collation the function call should use.
     /// If the OID is 0 (invalid or no-type) this method will return None,
     /// otherwise it will return Some(oid).
     #[inline]
     pub fn get_collation(&self) -> Option<pg_sys::Oid> {
         // SAFETY: see FcInfo::from_ptr
-        let fcinfo = unsafe { self.0.as_mut() }.unwrap();
-        (fcinfo.fncollation.to_u32() != 0).then_some(fcinfo.fncollation)
+        let oid = pg_sys::Oid::from(unsafe { pg_sys::PG_GET_COLLATION!(self.0).get() });
+        (oid != pg_sys::Oid::INVALID).then_some(oid)
     }
 
     /// Retrieve the type (as an Oid) of argument number `num`.
@@ -788,61 +773,6 @@ impl<'fcx> FcInfo<'fcx> {
         }
     }
 
-    #[inline]
-    pub fn srf_is_initialized(&self) -> bool {
-        // Safety: User must supply a valid fcinfo to from_ptr() in order
-        // to construct a FcInfo. If that constraint is maintained, this should
-        // be safe.
-        unsafe { !(*(*self.0).flinfo).fn_extra.is_null() }
-    }
-
-    /// Thin wrapper around [`pg_sys::init_MultiFuncCall`], made necessary
-    /// because this structure's FunctionCallInfo is a private field.
-    ///
-    /// This should initialize `self.0.flinfo.fn_extra`
-    #[inline]
-    pub unsafe fn init_multi_func_call(&mut self) -> &'fcx mut pg_sys::FuncCallContext {
-        unsafe {
-            let fcx: *mut pg_sys::FuncCallContext = pg_sys::init_MultiFuncCall(self.0);
-            debug_assert!(!fcx.is_null());
-            &mut *fcx
-        }
-    }
-
-    /// Equivalent to "per_MultiFuncCall" with no FFI cost, and a lifetime
-    /// constraint.
-    ///
-    /// Safety: Assumes `self.0.flinfo.fn_extra` is non-null
-    /// i.e. [`FcInfo::srf_is_initialized()`] would be `true`.
-    #[inline]
-    pub(crate) unsafe fn deref_fcx(&mut self) -> &'fcx mut pg_sys::FuncCallContext {
-        unsafe {
-            let fcx: *mut pg_sys::FuncCallContext = (*(*self.0).flinfo).fn_extra.cast();
-            debug_assert!(!fcx.is_null());
-            &mut *fcx
-        }
-    }
-
-    /// Safety: Assumes `self.0.flinfo.fn_extra` is non-null
-    /// i.e. [`FcInfo::srf_is_initialized()`] would be `true`.
-    #[inline]
-    pub unsafe fn srf_return_next(&mut self) {
-        unsafe {
-            self.deref_fcx().call_cntr += 1;
-            self.get_result_info().set_is_done(pg_sys::ExprDoneCond::ExprMultipleResult);
-        }
-    }
-
-    /// Safety: Assumes `self.0.flinfo.fn_extra` is non-null
-    /// i.e. [`FcInfo::srf_is_initialized()`] would be `true`.
-    #[inline]
-    pub unsafe fn srf_return_done(&mut self) {
-        unsafe {
-            pg_sys::end_MultiFuncCall(self.0, self.deref_fcx());
-            self.get_result_info().set_is_done(pg_sys::ExprDoneCond::ExprEndResult);
-        }
-    }
-
     /// # Safety
     /// Do not corrupt the `pg_sys::ReturnSetInfo` struct's data.
     #[inline]
@@ -861,7 +791,7 @@ impl<'fcx> FcInfo<'fcx> {
 // TODO: rebadge this as AnyElement
 pub struct Arg<'a, 'fcx>(&'a FcInfo<'fcx>, usize, &'a pg_sys::NullableDatum);
 
-impl<'fcx> Arg<'_, 'fcx> {
+impl<'a, 'fcx> Arg<'a, 'fcx> {
     /// # Performance note
     /// This uses an FFI call to obtain the Oid, so avoid calling it if not necessary.
     pub fn raw_oid(&self) -> pg_sys::Oid {
@@ -1023,4 +953,9 @@ impl<'fcx> ReturnSetInfoWrapper<'fcx> {
     pub fn get_tuple_desc(&mut self) -> *mut pgrx_pg_sys::TupleDescData {
         unsafe { (*self.0).setDesc }
     }
+}
+
+/// Denotes a type that may be passed as a Datum
+pub unsafe trait DatumPass {
+    const PASS: PassBy;
 }

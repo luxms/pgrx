@@ -30,18 +30,18 @@ mod cee_scape {
     where
         F: for<'a> FnOnce(&'a SigJmpBufFields) -> c_int,
     {
-        extern "C-unwind" {
+        unsafe extern "C-unwind" {
             fn call_closure_with_sigsetjmp(
                 savemask: c_int,
                 closure_env_ptr: *mut c_void,
-                closure_code: extern "C-unwind" fn(
+                closure_code: unsafe extern "C-unwind" fn(
                     jbuf: *const SigJmpBufFields,
                     env_ptr: *mut c_void,
                 ) -> c_int,
             ) -> c_int;
         }
 
-        extern "C-unwind" fn call_from_c_to_rust<F>(
+        unsafe extern "C-unwind" fn call_from_c_to_rust<F>(
             jbuf: *const SigJmpBufFields,
             closure_env_ptr: *mut c_void,
         ) -> c_int
@@ -66,7 +66,7 @@ mod cee_scape {
     }
 }
 
-use cee_scape::{call_with_sigsetjmp, SigJmpBufFields};
+use cee_scape::{SigJmpBufFields, call_with_sigsetjmp};
 
 /**
 Given a closure that is assumed to be a wrapped Postgres `extern "C-unwind"` function, [pg_guard_ffi_boundary]
@@ -116,7 +116,8 @@ own.
 
 Furthermore, Postgres is a single-threaded runtime.  As such, [`pg_guard_ffi_boundary`] should
 **only** be called from the main thread.  In fact, [`pg_guard_ffi_boundary`] will detect this
-and immediately panic.
+and immediately panic.  A build that sets pgrx's `no_thread_check_in_release` feature and has no
+`debug_assertions` detects nothing, and a call from any other thread is undefined behavior.
 
 More generally, Rust cannot guarantee destructors are always run, PGRX is written in Rust code, and
 the implementation of `pg_guard_ffi_boundary` relies on help from Postgres, the OS, and the C runtime;
@@ -143,8 +144,7 @@ being converted into a transaction-aborting Postgres `ERROR` by PGRX.
 [trivially-deallocated stack frame]: https://github.com/rust-lang/rfcs/blob/master/text/2945-c-unwind-abi.md#plain-old-frames
 **/
 use crate as pg_sys;
-use crate::panic::{CaughtError, ErrorReport, ErrorReportLocation, ErrorReportWithLevel};
-use core::ffi::CStr;
+use crate::panic::{CaughtError, CaughtPostgresError};
 use std::mem::MaybeUninit;
 
 #[inline(always)]
@@ -192,73 +192,22 @@ unsafe fn pg_guard_ffi_boundary_impl<T, F: FnOnce() -> T>(f: F) -> T {
         } else {
             // We've landed here b/c of a longjmp originating in Postgres
 
-            // the overhead to get the current [ErrorData] from Postgres and convert
-            // it into our [ErrorReportWithLevel] seems worth the user benefit
-            //
-            // Note that this only happens in the case of us trapping an error
-
-            // At this point, we're running within `pg_sys::ErrorContext`, but should be in the
-            // memory context the caller was in before we call [CopyErrorData()] and start using it
-            pg_sys::CurrentMemoryContext = caller_memxct;
-
-            // SAFETY: `pg_sys::CopyErrorData()` will always give us a valid pointer, so just assume so
-            let errdata_ptr = pg_sys::CopyErrorData();
-            let errdata = errdata_ptr.as_ref().unwrap_unchecked();
-
-            // copy out the fields we need to support pgrx' error handling
-            let level = errdata.elevel.into();
-            let sqlerrcode = errdata.sqlerrcode.into();
-            let message = if errdata.message.is_null() {
-                String::from("<null error message>")
-            } else {
-                CStr::from_ptr(errdata.message).to_string_lossy().to_string()
-            };
-            let detail = if errdata.detail.is_null() {
-                None
-            } else {
-                {
-                    Some(CStr::from_ptr(errdata.detail).to_string_lossy().to_string())
-                }
-            };
-            let hint = if errdata.hint.is_null() {
-                None
-            } else {
-                {
-                    Some(CStr::from_ptr(errdata.hint).to_string_lossy().to_string())
-                }
-            };
-            let funcname = if errdata.funcname.is_null() {
-                None
-            } else {
-                {
-                    Some(CStr::from_ptr(errdata.funcname).to_string_lossy().to_string())
-                }
-            };
-            let file = if errdata.filename.is_null() {
-                String::from("<null filename>")
-            } else {
-                CStr::from_ptr(errdata.filename).to_string_lossy().to_string()
-            };
-            let line = errdata.lineno as _;
-
-            // clean up after ourselves by freeing the result of [CopyErrorData] and restoring
-            // Postgres' understanding of where its next longjmp should go
-            pg_sys::FreeErrorData(errdata_ptr);
+            // Restore Postgres' understanding of where its next longjmp should go before calling
+            // anything that can raise an ERROR, as PG_CATCH() does.  The calls below are guarded,
+            // so an ERROR they raise unwinds out of here as a panic, which would leave Postgres
+            // jumping to our buffer, whose frame has returned, and calling context callbacks from
+            // the C frames that the longjmp discarded.
             pg_sys::PG_exception_stack = prev_exception_stack;
             pg_sys::error_context_stack = prev_error_context_stack;
 
+            // At this point, we're running within `pg_sys::ErrorContext`, but should be in the
+            // memory context the caller was in
+            pg_sys::CurrentMemoryContext = caller_memxct;
+
             // finally, turn this Postgres error into a Rust panic so that we can ensure proper
-            // Rust stack unwinding and also defer handling until later
-            std::panic::panic_any(CaughtError::PostgresError(ErrorReportWithLevel {
-                level,
-                inner: ErrorReport {
-                    sqlerrcode,
-                    message,
-                    detail,
-                    hint,
-                    location: ErrorReportLocation { file, funcname, line, col: 0, backtrace: None },
-                },
-            }))
+            // Rust stack unwinding and also defer handling until later.  The original stays on
+            // Postgres' error stack, so it can later be rethrown unchanged
+            std::panic::panic_any(CaughtError::PostgresError(CaughtPostgresError::catch()))
         }
     }
 }

@@ -10,22 +10,18 @@
  
 [package]
 name = "pgrx-macros"
-version = "0.15.0"
-authors = ["PgCentral Foundation, Inc. <contact@pgcentral.org>"]
-license = "MIT"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Proc Macros for 'pgrx'"
-homepage = "https://github.com/pgcentralfoundation/pgrx/"
-repository = "https://github.com/pgcentralfoundation/pgrx/"
+repository.workspace = true
 documentation = "https://docs.rs/pgrx-macros"
 readme = "README.md"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 proc-macro = true
-
-[package.metadata.docs.rs]
-# Enable `#[cfg(docsrs)]` (https://docs.rs/about/builds#cross-compiling)
-rustc-args = ["--cfg", "docsrs"]
 
 [features]
 no-schema-generation = ["pgrx-sql-entity-graph/no-schema-generation"]

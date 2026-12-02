@@ -1,609 +1,810 @@
-name: Run PGRX tests
+name: CI
 
 on:
   push:
     branches:
       - develop
-  pull_request:
-    branches:
-      - develop
+  pull_request: {}
+  workflow_dispatch: {}
 
+# A new push to a pull request cancels the pull request's earlier run. Each push to develop
+# gets its own group, so develop runs are never cancelled or queued behind each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Each job stops after 30 minutes, so a hung test cannot hold a runner for GitHub's default of
+# six hours. A cold run of the slowest job takes about 20.
 env:
   # NB: Don't modify `RUSTFLAGS` here, since it would override the ones
   # configured by `.cargo/config.toml` on macOS.
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: "false"
-  SCCACHE_MAX_FRAME_LENGTH: 100000000
-  # CARGO_LOG: cargo::core::compiler::fingerprint=info # Uncomment this to output compiler fingerprint info
-  TOOL_DIR: ./tools
+  # Only pushes to develop save caches. Pull requests restore develop's newest caches, so their
+  # caches cannot evict develop's from the repository's 10 GB of cache storage.
+  SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/develop' }}
 
 jobs:
-  lintck:
-    name: rustfmt, clippy, et al.
-    runs-on: ubuntu-22.04
+  # Pull requests run only the jobs that test what the change touches; see tools/ci/src/plan.rs.
+  # Pushes to develop run everything.
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     if: "!contains(github.event.head_commit.message, 'nogha')"
-    env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: /home/runner/.cache/sccache
-
+    outputs:
+      lint: ${{ steps.plan.outputs.lint }}
+      pg: ${{ steps.plan.outputs.pg }}
+      crates: ${{ steps.plan.outputs.crates }}
+      miri: ${{ steps.plan.outputs.miri }}
+      clang: ${{ steps.plan.outputs.clang }}
+      bindgen_harness: ${{ steps.plan.outputs.bindgen_harness }}
+      ui: ${{ steps.plan.outputs.ui }}
+      bench: ${{ steps.plan.outputs.bench }}
+      install_regression: ${{ steps.plan.outputs.install_regression }}
+      runas: ${{ steps.plan.outputs.runas }}
+      init: ${{ steps.plan.outputs.init }}
+      variants: ${{ steps.plan.outputs.variants }}
+      schema_release: ${{ steps.plan.outputs.schema_release }}
+      cross_package: ${{ steps.plan.outputs.cross_package }}
+      beta: ${{ steps.plan.outputs.beta }}
+      package: ${{ steps.plan.outputs.package }}
+      docsrs: ${{ steps.plan.outputs.docsrs }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up prerequisites and environment
+        with:
+          # A pull request's merge commit and its first parent, the base it merges into.
+          fetch-depth: 2
+      # The planner rarely changes, so its build is cached.
+      - name: Restore the CI driver
+        id: driver
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pgrx-ci
+          key: pgrx-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/**', 'Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Build the CI driver
+        if: steps.driver.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update -y -qq --fix-missing
-          
-          echo ""
-          
-          echo "----- Install / Set up sccache -----"
-          mkdir -p $HOME/.local/bin
-          curl -L https://github.com/mozilla/sccache/releases/download/v0.2.15/sccache-v0.2.15-x86_64-unknown-linux-musl.tar.gz | tar xz
-          mv -f sccache-v0.2.15-x86_64-unknown-linux-musl/sccache $HOME/.local/bin/sccache
-          chmod +x $HOME/.local/bin/sccache
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-          mkdir -p /home/runner/.cache/sccache
-          echo ""
+          tools/ci/setup.sh
+          cargo build --locked -p pgrx-ci
+          mkdir -p "$RUNNER_TEMP/pgrx-ci"
+          cp target/debug/pgrx-ci "$RUNNER_TEMP/pgrx-ci/"
+      - id: plan
+        name: Choose the jobs this change needs
+        env:
+          # `cargo metadata` needs any recent Cargo, not the pinned toolchain.
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            "$RUNNER_TEMP/pgrx-ci/pgrx-ci" plan --base HEAD^1 --head HEAD
+          else
+            "$RUNNER_TEMP/pgrx-ci/pgrx-ci" plan --all
+          fi
 
-          "$TOOL_DIR"/rustup.sh
-
-          # https://stackoverflow.com/questions/57968497/how-do-i-set-an-env-var-with-a-bash-expression-in-github-actions/57969570#57969570
-
-          echo "----- Outputting env -----"
-          env
-          echo ""
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        continue-on-error: false
+  lint:
+    name: rustfmt, clippy, licenses, doc links
+    needs: plan
+    if: needs.plan.outputs.lint == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 18
+      RUST_COMPONENTS: clippy
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: pgrx-lintck-cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml') }}
-
-      - name: Cache sccache directory
+          shared-key: lint
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - name: Restore cargo-deny
+        id: deny
         uses: actions/cache@v4
-        continue-on-error: false
         with:
-          path: /home/runner/.cache/sccache
-          key: pgrx-lintck-sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml') }}
-
-      - name: Start sccache server
-        run: sccache --start-server
-
-      - name: Print sccache stats (before)
-        run: sccache --show-stats
-
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: Install cargo-deny
+        if: steps.deny.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
       - name: Run rustfmt
         run: cargo fmt --all -- --check
-
       - name: Run license check
-        run: cargo install cargo-deny --locked && "$TOOL_DIR"/license-check.sh
-
-      # We can't lint most crates because they require "cargo pgrx init" to build
+        run: tools/license-check.sh
       - name: Clippy -Dwarnings sql-entity-graph
         run: cargo clippy -p pgrx-sql-entity-graph -- -Dwarnings
-
+      # Every other crate is checked for clippy errors, not warnings.
+      - name: Clippy -Awarnings
+        run: cargo clippy --tests --features pg18 --no-default-features -- -Awarnings
       - name: Check doc-links in pgrx-macros
         run: |
           cargo rustdoc -p pgrx-macros -- \
             --document-private-items \
             -Drustdoc::broken-intra-doc-links \
             -Drustdoc::invalid-html-tags
-
-      - name: Stop sccache server
-        run: sccache --stop-server || true
-
-  pgrx_tests:
-    name: Linux tests & examples
-    needs: lintck
-    runs-on: ubuntu-22.04
-    if: "!contains(github.event.head_commit.message, 'nogha')"
-    env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: /home/runner/.cache/sccache
-      PG_VER: ${{ matrix.postgres }}
-      RUST_TOOLCHAIN: ${{ matrix.rust || 'stable' }}
-
-    strategy:
-      matrix:
-        postgres: [ 13, 14, 15, 16, 17, 18 ]
-        include:
-          - postgres: 16
-            rust: "beta"
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up prerequisites and environment
+      - name: Check doc-links in pgrx
         run: |
-          sudo apt-get update -y -qq --fix-missing
-          
-          echo ""
-          echo "----- Install sccache -----"
-          mkdir -p $HOME/.local/bin
-          curl -L https://github.com/mozilla/sccache/releases/download/v0.2.15/sccache-v0.2.15-x86_64-unknown-linux-musl.tar.gz | tar xz
-          mv -f sccache-v0.2.15-x86_64-unknown-linux-musl/sccache $HOME/.local/bin/sccache
-          chmod +x $HOME/.local/bin/sccache
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-          mkdir -p /home/runner/.cache/sccache
-          echo ""
-          
-          echo "----- Set up dynamic variables -----"
-          cat $GITHUB_ENV
-          echo ""
-          
-          echo "----- Remove old postgres -----"
-          sudo apt remove -y '^postgres.*' '^libpq.*' '^clang.*' '^llvm.*' '^libclang.*' '^libllvm.*' '^mono-llvm.*'
-          echo ""
-          
-          echo "----- Install system dependencies -----"
-          sudo apt-get install -y \
-            build-essential \
-            llvm-14-dev libclang-14-dev clang-14 \
-            gcc \
-            libssl-dev \
-            libz-dev \
-            make \
-            pkg-config \
-            strace \
-            zlib1g-dev
-          echo ""
-
-          "$TOOL_DIR"/rustup.sh
-
-          echo "----- Set up cross compilation -----"
-          sudo apt-get install -y --fix-missing crossbuild-essential-arm64
-
-          echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> $GITHUB_ENV
-          # TODO: not all of these should be needed, but for now it's likely fine.
-          echo 'BINDGEN_EXTRA_CLANG_ARGS_aarch64-unknown-linux-gnu=-target aarch64-unknown-linux-gnu -isystem /usr/aarch64-linux-gnu/include/ -ccc-gcc-name aarch64-linux-gnu-gcc' >> $GITHUB_ENV
-          
-          echo "----- Print env -----"
-          env
-          echo ""
-
-      - name: Setup release Postgres apt repo
-        run: |
-          sudo apt-get install -y wget gnupg
-          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
-          wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo apt-key add -
-          sudo apt-get update -y -qq --fix-missing
-
-      - name: Install Postgres
-        run: |
-          sudo apt-get install -y \
-            postgresql-$PG_VER \
-            postgresql-server-dev-$PG_VER
-
-      - name: pg_config details
-        run: |
-          echo ""
-          echo "----- pg_config -----"
-          pg_config
-          echo ""
-
-      - name: Set up PostgreSQL permissions
-        run: sudo chmod a+rwx `/usr/lib/postgresql/$PG_VER/bin/pg_config --pkglibdir` `/usr/lib/postgresql/$PG_VER/bin/pg_config --sharedir`/extension /var/run/postgresql/
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        continue-on-error: false
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: pgrx-tests-cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml') }}
-
-      - name: Cache sccache directory
-        uses: actions/cache@v4
-        continue-on-error: false
-        with:
-          path: /home/runner/.cache/sccache
-          key: pgrx-tests-sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml') }}
-
-      - name: Start sccache server
-        run: sccache --start-server
-
-      - name: Print sccache stats (before run)
-        run: sccache --show-stats
-
-      - name: Install cargo-pgrx
-        run: cargo install --path cargo-pgrx/ --debug --force
-
-      - name: Run 'cargo pgrx init' against system-level ${{ matrix.postgres }}
-        run: cargo pgrx init --pg$PG_VER /usr/lib/postgresql/$PG_VER/bin/pg_config
-
-      - name: Run base-level tests
-        run: |
-          cargo test \
-            --features "pg$PG_VER" \
-            --package cargo-pgrx \
-            --package pgrx \
-            --package pgrx-macros \
-            --package pgrx-pg-sys \
-            --package pgrx-sql-entity-graph
-
-      - name: Check that cross-compiled pgrx-tests can build
-        run: |
-          cargo build --tests \
-            --features "pg$PG_VER" \
-            --package pgrx-tests \
-            --target aarch64-unknown-linux-gnu
-
-      - name: Run pgrx-tests with cshim enabled
-        run: |
-          cargo test \
-            --features "pg$PG_VER cshim proptest" \
-            --package pgrx-tests --lib
-
-      - name: Run pgrx-tests with cshim disabled
-        run: |
-          cargo test \
-            --features "pg$PG_VER proptest" \
-            --package pgrx-tests --lib
-
-      - name: Run UI tests
-        if: ${{ matrix.rust == null }}
-        run: |
-          cargo test \
-            --features "pg$PG_VER proptest" \
-            --package pgrx-tests --test ui
-
-
-      - name: Run all example tests
-        run: |
-          for example in $(find pgrx-examples -name Cargo.toml | cut -d/ -f2 | sort); do
-            echo "Running tests for $example"
-            CARGO_TARGET_DIR="$(pwd)/target" cargo test --manifest-path=pgrx-examples/$example/Cargo.toml  --features "pg$PG_VER" --no-default-features
-          done
-
-      - name: Run custom_types without schema generation example tests
-        run: CARGO_TARGET_DIR="$(pwd)/target" cargo test --manifest-path=pgrx-examples/custom_types/Cargo.toml  --features "pg$PG_VER no-schema-generation" --no-default-features
-
-      - name: Run range example regression tests
-        run: CARGO_TARGET_DIR="$(pwd)/target" cargo pgrx regress pg$PG_VER --manifest-path=pgrx-examples/range/Cargo.toml
-
-      - name: Run `cargo pgrx schema` against the versioned_custom_libname_so example
-        run: cd pgrx-examples/versioned_custom_libname_so && cargo pgrx schema pg$PG_VER
-
-      # Attempt to make the cache payload slightly smaller.
-      - name: Clean up built PGRX files
-        run: |
-          cd target/debug/deps/
-          for built_file in $(find * -type f -executable -print | grep -v "\.so$"); do
-            base_name=$(echo $built_file | cut -d- -f1);
-            for basefile in "$base_name".*; do
-              [ -f "$basefile" ] || continue;
-              echo "Removing $basefile"
-              rm $basefile
-            done;
-            echo "Removing $built_file"
-            rm $built_file
-          done
-
-      - name: Stop sccache server
-        run: sccache --stop-server || true
-
-  cargo_pgrx_init:
-    name: cargo pgrx init
-    runs-on: ubuntu-22.04
-    if: "!contains(github.event.head_commit.message, 'nogha')"
-    env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: /home/runner/.cache/sccache
-      PG_VER: 15
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up prerequisites and environment
-        run: |
-          sudo apt-get update -y -qq --fix-missing
-          
-          echo ""
-          
-          echo "----- Install / Set up sccache -----"
-          mkdir -p $HOME/.local/bin
-          curl -L https://github.com/mozilla/sccache/releases/download/v0.2.15/sccache-v0.2.15-x86_64-unknown-linux-musl.tar.gz | tar xz
-          mv -f sccache-v0.2.15-x86_64-unknown-linux-musl/sccache $HOME/.local/bin/sccache
-          chmod +x $HOME/.local/bin/sccache
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-          mkdir -p /home/runner/.cache/sccache
-          echo ""
-
-          cat $GITHUB_ENV
-          echo ""
-          
-          cat $GITHUB_ENV
-          echo ""
-          
-          echo "----- Remove old postgres -----"
-          sudo apt remove -y '^postgres.*' '^libpq.*' '^clang.*' '^llvm.*' '^libclang.*' '^libllvm.*' '^mono-llvm.*'
-          echo ""
-          
-          echo "----- Install system dependencies -----"
-          sudo apt-get install -y \
-            build-essential \
-            llvm-14-dev libclang-14-dev clang-14 \
-            gcc \
-            libssl-dev \
-            libz-dev \
-            make \
-            pkg-config \
-            strace \
-            zlib1g-dev
-          echo ""
-
-          "$TOOL_DIR"/rustup.sh
-
-          echo "----- Outputting env -----"
-          env
-          echo ""
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        continue-on-error: false
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: pgrx-cargo_init_tests-cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml') }}
-
-      - name: Cache sccache directory
-        uses: actions/cache@v4
-        continue-on-error: false
-        with:
-          path: /home/runner/.cache/sccache
-          key: pgrx-cargo_init_tests-sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml') }}
-
-      - name: Start sccache server
-        run: sccache --start-server
-
-      - name: Print sccache stats (before)
-        run: sccache --show-stats
-
-      - name: Install cargo-pgrx
-        run: cargo install --path cargo-pgrx/ --debug --force
-
-      - name: Run 'cargo pgrx init'
-        run: cargo pgrx init --pg$PG_VER download
-
-      # We can't do this with other lints because we need $PGRX_HOME
-      - name: Clippy -Awarnings
-        run: cargo clippy --tests --features pg$PG_VER --no-default-features -- -Awarnings
-
-      # This also requires $PGRX_HOME
-      - name: Check doc-links
-        run: |
-          cargo rustdoc -p pgrx --features pg$PG_VER -- \
+          cargo rustdoc -p pgrx --features pg18 -- \
             --document-private-items \
             -Drustdoc::broken-intra-doc-links \
             -Drustdoc::invalid-html-tags
 
-      - name: create new sample extension
-        run: cd /tmp/ && cargo pgrx new sample
-
-      # hack Cargo.toml to use this version of pgrx from github
-      - name: hack Cargo.toml
-        run: |
-          echo "[patch.crates-io]" >> /tmp/sample/Cargo.toml
-          echo "pgrx        = { path = \"${GITHUB_WORKSPACE}/pgrx\"        }" >> /tmp/sample/Cargo.toml
-          echo "pgrx-macros = { path = \"${GITHUB_WORKSPACE}/pgrx-macros\" }" >> /tmp/sample/Cargo.toml
-          echo "pgrx-tests  = { path = \"${GITHUB_WORKSPACE}/pgrx-tests\"  }" >> /tmp/sample/Cargo.toml
-
-      - name: show Cargo.toml
-        run: cat /tmp/sample/Cargo.toml
-
-      - name: Test sample
-        run: cd /tmp/sample && cargo pgrx test pg$PG_VER
-
-      - name: Stop sccache server
-        run: sccache --stop-server || true
-
-  build_mac:
-    name: MacOS build & test
-    needs: lintck
+  # Every package that needs PostgreSQL, against every supported version on every supported
+  # platform.
+  pg:
+    name: ${{ matrix.platform }} PG${{ matrix.pg }}
+    needs: plan
+    if: needs.plan.outputs.pg != ''
     runs-on: ${{ matrix.os }}
-    if: "!contains(github.event.head_commit.message, 'nogha')"
-    env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: /Users/runner/Library/Caches/Mozilla.sccache
-      SCCACHE_IDLE_TIMEOUT: 0
-
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
-        os: [ "macos-15-intel", "macos-15" ] # Intel and Apple Silicon
-        # Since Postgres 16 on macOS the dynamic library extension is "dylib" (instead of "so" on older versions),
-        # so it's important to test against both versions (with "old" and "new" extensions).
-        #
-        # See https://github.com/pgcentralfoundation/pgrx/pull/1300
-        postgresql: [ 15, 16 ]
-
-    steps:
-      - uses: Homebrew/actions/setup-homebrew@main
-        if: runner.arch == 'ARM64'
-
-      # install postgres with homebrew, but do't let homebrew do an update too.  The update
-      # process not only takes forever, but it tends to fail when the internet changes
-      #       https://github.com/Homebrew/brew/issues/1670#issuecomment-267096602
-      - name: brew install postgresql
-        if: runner.arch == 'ARM64'
-        run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install ${FORMULA}
-          
-          echo "$(brew --prefix ${FORMULA})/bin" >> $GITHUB_PATH
-        env:
-          FORMULA: postgresql@${{ matrix.postgresql }}
-
-      # Homebrew no longer publishes Intel bottles. Use the official universal binaries.
-      - name: Install Postgres.app on Intel
-        if: runner.arch == 'X64'
-        env:
-          POSTGRES_MAJOR: ${{ matrix.postgresql }}
-        run: |
-          case "$POSTGRES_MAJOR" in
-            15) POSTGRES_SHA=56befeb4b82ddf745ff6cfd46ac9dc101ade7ae67fd5a79c0c564eeb12011b59 ;;
-            16) POSTGRES_SHA=cdd4023c68cd0a21b8de6ac7c6e325097182a44e60ab037531ba5ac713274661 ;;
-          esac
-          POSTGRES_DMG="$RUNNER_TEMP/Postgres.dmg"
-          curl --fail --location --retry 3 --retry-all-errors \
-            "https://github.com/PostgresApp/PostgresApp/releases/download/v2.9.7/Postgres-2.9.7-${POSTGRES_MAJOR}.dmg?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --output "$POSTGRES_DMG"
-          echo "$POSTGRES_SHA  $POSTGRES_DMG" | shasum -a 256 --check
-          mkdir -p "$RUNNER_TEMP/postgres-mount"
-          hdiutil attach "$POSTGRES_DMG" -nobrowse -mountpoint "$RUNNER_TEMP/postgres-mount"
-          sudo ditto "$RUNNER_TEMP/postgres-mount/Postgres.app" /Applications/Postgres.app
-          hdiutil detach "$RUNNER_TEMP/postgres-mount"
-          echo "/Applications/Postgres.app/Contents/Versions/$POSTGRES_MAJOR/bin" >> "$GITHUB_PATH"
-
-      - uses: actions/checkout@v4
-
-      - name: Set up prerequisites and environment
-        run: |
-          echo ""
-          
-          echo "----- Install sccache -----"
-          SCCACHE_ARCH=$(uname -m)
-          if [ "$SCCACHE_ARCH" = arm64 ]; then SCCACHE_ARCH=aarch64; fi
-          SCCACHE_ARCHIVE="sccache-v0.5.4-${SCCACHE_ARCH}-apple-darwin"
-          curl --fail --location "https://github.com/mozilla/sccache/releases/download/v0.5.4/${SCCACHE_ARCHIVE}.tar.gz" | tar xz
-          mkdir -p "$HOME/.local/bin"
-          mv "${SCCACHE_ARCHIVE}/sccache" "$HOME/.local/bin/sccache"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          mkdir -p $SCCACHE_DIR
-          sccache --version
-          
-          echo "----- Getting pre-installed Postgres major version -----"
-          PG_VER=$(pg_config --version | awk '{split($2,a,"."); print a[1]}')
-          echo "PG_VER=$PG_VER" >> $GITHUB_ENV
-          cat $GITHUB_ENV
-          
-          echo "----- Set up Postgres permissions -----"
-          sudo chmod a+rwx `$(which pg_config) --pkglibdir` `$(which pg_config) --sharedir`/extension
-          # ls -lath `$(which pg_config) --pkglibdir` `$(which pg_config) --sharedir`/extension
-          echo ""
-
-          "$TOOL_DIR"/rustup.sh
-
-          echo "----- Outputting env -----"
-          env
-          echo ""
-
-
-      - name: Cache sccache directory
-        uses: actions/cache@v4
-        continue-on-error: false
-        with:
-          path: /Users/runner/Library/Caches/Mozilla.sccache
-          key: pgrx-sccache-${{matrix.os}}-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml', '.cargo/config.toml') }}
-
-      - name: Cache cargo directory
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo
-          key: pgrx-cargo-${{matrix.os}}-tests-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml', '.cargo/config.toml') }}
-
-      - name: Start sccache server
-        run: sccache --start-server
-
-      - name: Print sccache stats
-        run: sccache --show-stats
-
-      - name: Install cargo-pgrx
-        run: cargo install --path cargo-pgrx/ --debug --force
-
-      - name: Print sccache stats
-        run: sccache --show-stats
-
-      - name: Run 'cargo pgrx init'
-        run: |
-          set -x
-          cargo pgrx init --pg$PG_VER $(which pg_config)
-
-      - name: Run tests
-        run: cargo test --all --features "pg$PG_VER pg_test cshim proptest" --no-default-features
-
-      - name: Print sccache stats
-        run: sccache --show-stats
-
-      - name: Stop sccache server
-        run: sccache --stop-server || true
-
-  build_windows:
-    name: Windows build & test
-    needs: lintck
-    runs-on: ${{ matrix.os }}
-    if: "!contains(github.event.head_commit.message, 'nogha')"
+        include:
+          # Clang 19 changed libclang's spelling locations and Clang 20 added predefined
+          # macros, so PG18 and PG19 build with a current Clang and the older versions keep
+          # Ubuntu 22.04's Clang 14.
+          - { platform: linux-x64, os: ubuntu-22.04, pg: 15, clang: 14 }
+          - { platform: linux-x64, os: ubuntu-22.04, pg: 16, clang: 14 }
+          - { platform: linux-x64, os: ubuntu-22.04, pg: 17, clang: 14 }
+          - { platform: linux-x64, os: ubuntu-22.04, pg: 18, clang: 21 }
+          - { platform: linux-x64, os: ubuntu-22.04, pg: 19, clang: 21 }
+          # aarch64 Linux is an unsigned-char target, so it covers C char semantics in
+          # generated macros and Datum conversions that x86_64 cannot.
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, pg: 15 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, pg: 16 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, pg: 17 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, pg: 18 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, pg: 19 }
+          # PostgreSQL 16 and later name extension libraries "dylib" on macOS, and PostgreSQL
+          # 15 used "so" (see https://github.com/pgcentralfoundation/pgrx/pull/1300).
+          - { platform: macos, os: macos-26, pg: 15 }
+          - { platform: macos, os: macos-26, pg: 16 }
+          - { platform: macos, os: macos-26, pg: 17 }
+          - { platform: macos, os: macos-26, pg: 18 }
+          - { platform: macos, os: macos-26, pg: 19 }
+          - { platform: windows, os: windows-2025, pg: 15 }
+          - { platform: windows, os: windows-2025, pg: 16 }
+          - { platform: windows, os: windows-2025, pg: 17 }
+          - { platform: windows, os: windows-2025, pg: 18 }
+          - { platform: windows, os: windows-2025, pg: 19 }
     env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: C:\Users\runneradmin\sccache
-      SCCACHE_IDLE_TIMEOUT: 0
-      PG_VER: ${{ matrix.postgresql }}
-
-    strategy:
-      matrix:
-        os: [ "windows-2022" ]
-        postgresql: [ 13, 17 ]
-
+      PG_VER: ${{ matrix.pg }}
+      CLANG_VER: ${{ matrix.clang }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up prerequisites and environment
+      - name: Restore the PostgreSQL 19 build
+        if: matrix.platform == 'macos' && matrix.pg == 19
+        uses: actions/cache@v4
+        with:
+          # The cache action refuses paths that contain `..`.
+          path: ${{ runner.temp }}/pg19
+          key: pg19-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pgrx-pg-config/src/lib.rs') }}
+      - name: Set up Rust and PostgreSQL ${{ matrix.pg }}
+        shell: bash
+        env:
+          PG19_CACHE: ${{ runner.temp }}/pg19
+        run: tools/ci/setup.sh
+      # Third-party crates build the same way for every PostgreSQL version, so all of a
+      # platform's jobs share the cache that its PG18 job saves on pushes to develop.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pg-${{ matrix.platform }}
+          workspaces: |
+            . -> target
+            . -> target-ext
+          cache-bin: "false"
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' && matrix.pg == 18 }}
+      - name: Test the packages that need PostgreSQL
+        shell: bash
         run: |
-          Write-Output ""
+          cargo build --locked -p pgrx-ci
+          target/debug/pgrx-ci test-pg --pg "$PG_VER" --run "${{ needs.plan.outputs.pg }}" --cli-checks
 
-          echo "----- Install sccache -----"
-          curl.exe --fail --location --retry 3 --retry-all-errors "https://github.com/mozilla/sccache/releases/download/v0.5.4/sccache-v0.5.4-x86_64-pc-windows-msvc.tar.gz?run=$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --output sccache.tar.gz
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          tar -xzvf sccache.tar.gz
-          Move-Item -Force "sccache-v0.5.4-x86_64-pc-windows-msvc\sccache.exe" -Destination "C:\Windows\System32"
-          New-Item -ItemType Directory -Force -Path $env:SCCACHE_DIR | Out-Null
-          sccache --version
-
-          rustup update
-
-          Write-Output "----- Outputting env -----"
-          Get-ChildItem Env:
-          Write-Output ""
-
-
-      - name: Cache sccache directory
-        uses: actions/cache@v4
-        continue-on-error: false
+  # The packages that don't need PostgreSQL, on each platform. cargo-pgrx's install
+  # regression test installs pgrx-unit-tests, so these jobs still configure PostgreSQL 18.
+  crates:
+    name: ${{ matrix.platform }} crates
+    needs: plan
+    if: needs.plan.outputs.crates != ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, os: ubuntu-22.04, clang: 21 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm }
+          - { platform: macos, os: macos-26 }
+          - { platform: windows, os: windows-2025 }
+    env:
+      PG_VER: 18
+      CLANG_VER: ${{ matrix.clang }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust and PostgreSQL 18
+        shell: bash
+        run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: C:\Users\runneradmin\sccache
-          key: pgrx-sccache-${{matrix.os}}-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml', '.cargo/config.toml') }}
-
-      - name: Cache cargo directory
+          shared-key: crates-${{ matrix.platform }}
+          cache-bin: "false"
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      # A cached binary spares every run a download that GitHub's release CDN sometimes refuses.
+      - name: Restore cargo-nextest
+        id: nextest
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo
-          key: pgrx-cargo-${{matrix.os}}-tests-${{ hashFiles('**/Cargo.lock', '.github/workflows/tests.yml', '.cargo/config.toml') }}
+          path: ~/.cargo/bin/cargo-nextest${{ runner.os == 'Windows' && '.exe' || '' }}
+          key: cargo-nextest-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: Install cargo-nextest
+        if: steps.nextest.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # On macOS install-action puts tools in ~/.install-action/bin, where the cache doesn't
+      # look. Cargo finds subcommands in ~/.cargo/bin even when it isn't on PATH.
+      - name: Keep cargo-nextest where the cache saves it
+        if: runner.os == 'macOS' && steps.nextest.outputs.cache-hit != 'true'
+        run: mkdir -p ~/.cargo/bin && cp "$(command -v cargo-nextest)" ~/.cargo/bin/
+      - name: Test the packages that don't need PostgreSQL
+        shell: bash
+        run: |
+          cargo build --locked -p pgrx-ci
+          target/debug/pgrx-ci test-crates ${{ needs.plan.outputs.crates }}
+      # This test builds both slices of a universal installation, so it needs the other
+      # slice's standard library. Its synthetic headers make one job enough.
+      - name: Run universal macOS binding build harness
+        if: matrix.platform == 'macos' && contains(needs.plan.outputs.crates, 'pgrx-bindgen')
+        run: |
+          tools/ci/retry.sh rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo test --locked --package pgrx-bindgen --test macro_build \
+            universal_macos_installations_build_both_slices -- --include-ignored --exact --test-threads=1
 
-      - name: Start sccache server
-        run: sccache --start-server
+  # Variants of the PG test build that only Linux runs: pgrx-unit-tests without the C shim,
+  # custom_types without schema generation, and a cross build of pgrx-unit-tests for aarch64.
+  variants:
+    name: linux-x64 PG${{ matrix.pg }} variants
+    needs: plan
+    if: needs.plan.outputs.variants == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { pg: 15, clang: 14 }
+          - { pg: 16, clang: 14 }
+          - { pg: 17, clang: 14 }
+          - { pg: 18, clang: 21 }
+          - { pg: 19, clang: 21 }
+    env:
+      PG_VER: ${{ matrix.pg }}
+      CLANG_VER: ${{ matrix.clang }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust and PostgreSQL ${{ matrix.pg }}
+        run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: variants
+          workspaces: |
+            . -> target
+            . -> target-ext
+            . -> target-cross
+          cache-bin: "false"
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' && matrix.pg == 18 }}
+      # Generated C macros are checked against the server headers' target, so the aarch64
+      # cross build needs headers configured for aarch64. Fetch the arm64 build of the
+      # installed postgresql-server-dev package from PGDG.
+      - name: Fetch aarch64 PostgreSQL server headers for the cross build
+        id: arm64-headers
+        run: |
+          set -eu
+          repo=https://apt.postgresql.org/pub/repos/apt
+          cn="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          want="$(dpkg-query -W -f='${Version}' "postgresql-server-dev-$PG_VER")"
+          deb=""
+          for dist in "$cn-pgdg/main" "$cn-pgdg/$PG_VER" "$cn-pgdg-snapshot/main" "$cn-pgdg-snapshot/$PG_VER"; do
+            deb="$(curl -fsSL "$repo/dists/$dist/binary-arm64/Packages.gz" 2>/dev/null | gunzip \
+              | awk -v p="postgresql-server-dev-$PG_VER" -v v="$want" \
+                  '$1=="Package:"{k=$2} $1=="Version:"{ver=$2} !found && $1=="Filename:" && k==p && ver==v {print $2; found=1}' || true)"
+            [ -n "$deb" ] && break
+          done
+          test -n "$deb" || { echo "no arm64 postgresql-server-dev-$PG_VER $want in PGDG"; exit 1; }
+          curl -fsSL -o "$RUNNER_TEMP/pg-server-dev-arm64.deb" "$repo/$deb"
+          dpkg-deb -x "$RUNNER_TEMP/pg-server-dev-arm64.deb" "$RUNNER_TEMP/pg-arm64"
+          server="$RUNNER_TEMP/pg-arm64/usr/include/postgresql/$PG_VER/server"
+          grep -q 'on aarch64' "$server/pg_config.h" || { echo "fetched headers are not aarch64"; exit 1; }
+          echo "server=$server" >> "$GITHUB_OUTPUT"
+          sudo apt-get install -y -qq --no-install-recommends crossbuild-essential-arm64 > /dev/null
+          tools/ci/retry.sh rustup target add aarch64-unknown-linux-gnu
+      # Only this step sees the target headers; tests elsewhere check that builds without them
+      # refuse. Build scripts still generate bindings and C macros from the aarch64 headers and
+      # compile the aarch64 C shim; checking skips only Rust code generation and linking, which
+      # the arm64 jobs cover natively. It runs beside the other variants, in its own target
+      # directory: Cargo builds host crates differently for a cross build, so it would share
+      # nothing with them, and it is mostly single-threaded build scripts.
+      - name: Build the variants
+        env:
+          PGRX_INCLUDEDIR_SERVER_aarch64_unknown_linux_gnu: ${{ steps.arm64-headers.outputs.server }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64-unknown-linux-gnu: -target aarch64-unknown-linux-gnu -isystem /usr/aarch64-linux-gnu/include/ -ccc-gcc-name aarch64-linux-gnu-gcc
+        run: |
+          cargo build --locked -p pgrx-ci
+          target/debug/pgrx-ci test-variants --pg "$PG_VER"
 
-      - name: Print sccache stats
-        run: sccache --show-stats
+  # A target bundle is generated on the platform an extension will run on, and is all another
+  # machine needs to package for it. These two jobs do that across architectures.
+  cross-bundle:
+    name: PG18 bundle on Linux ARM64
+    needs: plan
+    if: needs.plan.outputs.cross_package == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      PG_VER: 18
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      # Restore what the PG18 tests on this platform saved, and save nothing more.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pg-linux-arm64
+          save-if: false
+      - name: Generate the bundle
+        run: |
+          cargo build --locked --package cargo-pgrx
+          target/debug/cargo-pgrx pgrx package --package versioned_so --debug --bundle-generate \
+            --pg-config "$PG_CONFIG" --out-dir "$RUNNER_TEMP/bundle" --cargo=--locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg18-linux-arm64-bundle
+          # The name starts with the pgrx version that generated the bundle.
+          path: ${{ runner.temp }}/bundle/pgrx-*-pg18-aarch64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
+          retention-days: 1
 
+  cross-package:
+    name: Linux x64 to Linux ARM64 PG18 package
+    needs: [plan, cross-bundle]
+    if: needs.plan.outputs.cross_package == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      # The runner image has Clang; pointing pgrx at none shows a full bundle needs none.
+      CLANG_PATH: /nonexistent/clang
+      LIBCLANG_PATH: /nonexistent
+    steps:
+      - uses: actions/checkout@v4
+      # No PostgreSQL, server headers or Clang: the bundle stands in for all three.
+      - run: tools/ci/setup.sh
+      - name: Install the ARM64 linker and Rust target
+        run: |
+          tools/ci/retry.sh sudo apt-get update -qq
+          tools/ci/retry.sh sudo apt-get install -y -qq --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          tools/ci/retry.sh rustup target add aarch64-unknown-linux-gnu
+      - uses: actions/download-artifact@v4
+        with:
+          name: pg18-linux-arm64-bundle
+          path: ${{ runner.temp }}/bundle
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cross-package
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - name: Package from the bundle and check the ARM64 package
+        run: |
+          cargo build --locked -p pgrx-ci
+          bundle=$(echo "$RUNNER_TEMP"/bundle/pgrx-*-pg18-aarch64-unknown-linux-gnu.tar.gz)
+          target/debug/pgrx-ci cross-package --bundle "$bundle"
+
+  miri:
+    name: Miri
+    needs: plan
+    if: needs.plan.outputs.miri == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 18
+      # The nightly is pinned so that a new nightly, or one shipped without Miri, cannot
+      # fail this job on its own.
+      MIRI_TOOLCHAIN: nightly-2026-10-29
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - run: tools/ci/retry.sh rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src,rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      # Only Miri checks that a pointer Datum keeps its provenance through an integer, and its
+      # strict provenance mode makes the fcinfo test reject an integer round trip. In the varlena
+      # tests, Miri also reports padding that a typed copy left uninitialized, where a native
+      # run reads whatever the stack held.
+      - name: Check pointer provenance and PgVarlena padding with Miri
+        run: |
+          cargo "+$MIRI_TOOLCHAIN" miri test --package pgrx-pg-sys \
+            --features "pg$PG_VER" --no-default-features --lib datum
+          MIRIFLAGS=-Zmiri-strict-provenance cargo "+$MIRI_TOOLCHAIN" miri test --package pgrx \
+            --features "pg$PG_VER" --no-default-features --lib fcinfo
+          MIRIFLAGS=-Zmiri-strict-provenance cargo "+$MIRI_TOOLCHAIN" miri test --package pgrx \
+            --features "pg$PG_VER" --no-default-features --lib varlena
+
+  # A libclang that cannot analyze a macro makes the generator skip it, which no test run under
+  # that libclang can see. So every Clang major runs the generator's tests, generates each
+  # PostgreSQL version's macros and tests PostgreSQL 18's, on both Linux architectures, and
+  # clang-compare then requires the majors to have generated the same macros. Ubuntu 22.04
+  # has Clang 14 and 15, Ubuntu 24.04 has 14 to 20, and apt.llvm.org has the rest for both
+  # architectures, so no major is left out. 23 is the newest release there.
+  clang:
+    name: ${{ matrix.platform }} Clang ${{ matrix.clang }} C macros
+    needs: plan
+    if: needs.plan.outputs.clang == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, linux-arm64]
+        clang: [14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+        include:
+          - { platform: linux-x64, os: ubuntu-22.04 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm }
+    env:
+      CLANG_VER: ${{ matrix.clang }}
+      PG_HEADER_VERS: 15 16 17 18 19
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust, Clang ${{ matrix.clang }} and the PostgreSQL headers
+        run: tools/ci/setup.sh
+      # An architecture's cells share the cache that its Clang 21 cell saves on pushes to
+      # develop. The Clang version changes none of the third-party crates but clang-sys.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clang-${{ matrix.platform }}
+          cache-bin: "false"
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' && matrix.clang == 21 }}
+      - name: Restore cargo-nextest
+        id: nextest
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-nextest
+          key: cargo-nextest-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: Install cargo-nextest
+        if: steps.nextest.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Test the C macro generator
+        id: generator
+        run: cargo nextest run --locked --no-fail-fast --package pgrx-c-macros
+      # The later steps run even when a test step failed, so one run shows everything a
+      # Clang breaks. PostgreSQL 18 builds last, for the tests that follow.
+      - name: Generate every PostgreSQL version's macros
+        if: ${{ !cancelled() && steps.generator.conclusion != 'skipped' }}
+        run: |
+          cargo build --locked -p pgrx-ci
+          target/debug/pgrx-ci macro-summaries --clang "$CLANG_VER" \
+            --out "$RUNNER_TEMP/macro-summaries" 15 16 17 19 18
+      - name: Test the generated PostgreSQL 18 macros
+        if: ${{ !cancelled() && steps.generator.conclusion != 'skipped' }}
+        run: cargo test --locked --package pgrx-pg-sys --features pg18 --no-default-features
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.generator.conclusion != 'skipped' }}
+        with:
+          name: macro-summaries-${{ matrix.platform }}-clang${{ matrix.clang }}
+          path: ${{ runner.temp }}/macro-summaries
+          if-no-files-found: error
+          retention-days: 7
+
+  # Fails when a macro is generated under one Clang major and skipped under another, or is
+  # generated with a different safety or calling contract; see tools/ci/src/macros.rs. It runs
+  # even when a cell failed, to compare the summaries that the other cells uploaded.
+  clang-compare:
+    name: C macros agree across Clang versions
+    needs: [plan, clang]
+    if: ${{ !cancelled() && needs.plan.outputs.clang == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macro-summaries-*
+          path: ${{ runner.temp }}/macro-summaries
+      # The plan job built and cached this run's driver.
+      - name: Restore the CI driver
+        id: driver
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pgrx-ci
+          key: pgrx-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/**', 'Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Build the CI driver
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          tools/ci/setup.sh
+          cargo build --locked -p pgrx-ci
+          mkdir -p "$RUNNER_TEMP/pgrx-ci"
+          cp target/debug/pgrx-ci "$RUNNER_TEMP/pgrx-ci/"
+      - name: Compare the macros each Clang generated
+        run: |
+          "$RUNNER_TEMP/pgrx-ci/pgrx-ci" macro-compare "$RUNNER_TEMP/macro-summaries"
+
+  # These build isolated fixture crates with synthetic headers, so one job covers them.
+  bindgen-harness:
+    name: Binding build harnesses
+    needs: plan
+    if: needs.plan.outputs.bindgen_harness == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CLANG_VER: 21
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bindgen-harness
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      # The fixture builds run Cargo offline, and one cross-compiles for aarch64.
+      - name: Fetch every locked crate and set up the aarch64 cross build
+        run: |
+          cargo fetch --locked
+          tools/ci/retry.sh rustup target add aarch64-unknown-linux-gnu
+          sudo apt-get install -y -qq --no-install-recommends crossbuild-essential-arm64 > /dev/null
+      - name: Run the binding build harnesses
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64-unknown-linux-gnu: -target aarch64-unknown-linux-gnu -isystem /usr/aarch64-linux-gnu/include/ -ccc-gcc-name aarch64-linux-gnu-gcc
+        run: |
+          cargo test --locked --package pgrx-bindgen \
+            --test macro_build --test shipped_macros -- --include-ignored --test-threads=1
+
+  # These tests are ignored by default because each compiles its own copy of pgrx. Neither
+  # depends on the PostgreSQL version, so they run once, here.
+  ui:
+    name: UI tests
+    needs: plan
+    if: needs.plan.outputs.ui == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 18
+      CLANG_VER: 21
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ui
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - run: |
+          cargo test --locked --features "pg$PG_VER proptest" \
+            --package pgrx-unit-tests --test ui -- --ignored
+
+  # A debug build of the benching example smoke-tests `cargo pgrx bench`.
+  bench:
+    name: cargo pgrx bench
+    needs: plan
+    if: needs.plan.outputs.bench == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 18
+      CLANG_VER: 21
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - run: |
+          cargo build --locked -p cargo-pgrx
+          target/debug/cargo-pgrx pgrx bench pg$PG_VER \
+            bench_normalize_phrase \
+            --debug \
+            --manifest-path=pgrx-examples/benching/Cargo.toml \
+            --group-name ci_benching_smoke
+
+  install-regression:
+    name: cargo pgrx install from a virtual workspace
+    needs: plan
+    if: needs.plan.outputs.install_regression == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 18
+      CLANG_VER: 21
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: install-regression
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      # The crates jobs skip these tests, so this job runs the ignored one and the others.
+      - run: cargo test --locked --package cargo-pgrx --test install_pg_test_regression -- --include-ignored
+
+  runas:
+    name: cargo pgrx test --runas
+    needs: plan
+    if: needs.plan.outputs.runas == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 15
+      CLANG_VER: 14
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: runas
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - name: Test cargo pgrx test --runas
+        run: |
+          cargo build --locked -p cargo-pgrx
+          echo 0 | sudo tee /proc/sys/fs/protected_fifos
+          cd pgrx-examples/arrays && ../../target/debug/cargo-pgrx pgrx test pg$PG_VER --runas postgres --pgdata=/tmp/pgdata
+
+  # `cargo pgrx init` downloads and compiles PostgreSQL, then a new extension from the
+  # template is tested against this checkout's pgrx.
+  init:
+    name: cargo pgrx init and new
+    needs: plan
+    if: needs.plan.outputs.init == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 15
+      CLANG_VER: 14
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: init
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - name: Install PostgreSQL's build dependencies
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends \
+            bison flex libicu-dev libreadline-dev libssl-dev pkg-config zlib1g-dev > /dev/null
       - name: Install cargo-pgrx
-        run: cargo install --path cargo-pgrx/ --debug --force
-
-      - name: Print sccache stats
-        run: sccache --show-stats
-
+        run: cargo install --locked --path cargo-pgrx/ --debug --force --target-dir target
       - name: Run 'cargo pgrx init'
-        run: cargo pgrx init --pg$env:PG_VER=download
+        run: PGRX_HOME="$RUNNER_TEMP/pgrx-home-download" cargo pgrx init --pg$PG_VER download
+      - name: Create a new extension
+        run: cd "$RUNNER_TEMP" && cargo pgrx new sample
+      - name: Use this checkout's pgrx in the new extension
+        run: |
+          {
+            echo "[patch.crates-io]"
+            echo "pgrx-bench  = { path = \"${GITHUB_WORKSPACE}/pgrx-bench\"  }"
+            echo "pgrx        = { path = \"${GITHUB_WORKSPACE}/pgrx\"        }"
+            echo "pgrx-macros = { path = \"${GITHUB_WORKSPACE}/pgrx-macros\" }"
+            echo "pgrx-tests  = { path = \"${GITHUB_WORKSPACE}/pgrx-tests\"  }"
+          } >> "$RUNNER_TEMP/sample/Cargo.toml"
+          cat "$RUNNER_TEMP/sample/Cargo.toml"
+      # Sharing the workspace's target directory reuses the build dependencies and proc
+      # macros that the steps above compiled, where the sample resolves the same versions.
+      - name: Test the new extension against the downloaded PostgreSQL
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: cd "$RUNNER_TEMP/sample" && PGRX_HOME="$RUNNER_TEMP/pgrx-home-download" cargo pgrx test pg$PG_VER
 
-      - name: Run tests
-        run: cargo test --all --no-default-features --features "pg$env:PG_VER pg_test cshim proptest" --all-targets
+  # aarch64 release builds without LTO and with many codegen units keep `.pgrxsc` only if
+  # SHF_GNU_RETAIN survives LLVM, binutils and `ld --gc-sections`, which has broken in the
+  # wild (see the pglinter 0.18.0 failure). If cargo-pgrx's injected `--no-gc-sections`
+  # workaround regresses, schema generation fails with "no embedded pgrx schema section found".
+  schema-release:
+    name: linux-arm64 cargo pgrx schema --release
+    needs: plan
+    if: needs.plan.outputs.schema_release == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      PG_VER: 17
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: schema-release
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - name: Exercise cargo pgrx schema --release against pgrx-unit-tests
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --locked -p cargo-pgrx
+          cd pgrx-unit-tests && ../target/debug/cargo-pgrx pgrx schema pg$PG_VER --release
 
-      - name: Print sccache stats
-        run: sccache --show-stats
+  # A new compiler almost always breaks the build rather than a test, so Rust beta only
+  # builds the tests.
+  beta:
+    name: Rust beta build
+    needs: plan
+    if: needs.plan.outputs.beta == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 18
+      CLANG_VER: 21
+      # rust-toolchain.toml would otherwise select the pinned stable toolchain.
+      RUSTUP_TOOLCHAIN: beta
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - run: tools/ci/retry.sh rustup toolchain install beta --profile minimal --component rustfmt && rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: beta
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - name: Build the workspace tests with Rust beta
+        run: |
+          cargo test --locked --workspace --no-run --exclude pgrx-unit-tests \
+            --features "pg$PG_VER" --no-default-features
+          cargo test --locked --no-run --features "pg$PG_VER cshim proptest" --package pgrx-unit-tests --lib
+          cargo test --locked --no-run --features "pg$PG_VER proptest" --package pgrx-unit-tests
 
-      - name: Stop sccache server
-        run: sccache --stop-server || true
+  package:
+    name: Package
+    needs: plan
+    if: needs.plan.outputs.package == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      PG_VER: 15
+      CLANG_VER: 14
+      # Any rustc warning or Cargo lint fails this job, including the manifest lints
+      # `cargo publish` reports. Workspace-level lints appear only in builds inside the
+      # workspace, such as installing cargo-pgrx, rather than in packaged-crate builds.
+      CARGO_BUILD_WARNINGS: deny
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: package
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      - name: Test pgrx can be packaged as a new version
+        run: |
+          ./update-versions.sh 0.0.999-rc.999
+          cargo package \
+            --allow-dirty \
+            -p pgrx-pg-config \
+            -p pgrx-c-macros \
+            -p pgrx-bindgen \
+            -p pgrx-sql-entity-graph \
+            -p pgrx-macros \
+            -p pgrx-pg-sys \
+            -p pgrx \
+            -p pgrx-bench \
+            -p pgrx-tests \
+            -p cargo-pgrx \
+            --features "pg$PG_VER"
+
+  docsrs:
+    name: docs.rs builds
+    needs: plan
+    if: needs.plan.outputs.docsrs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/setup.sh
+      - run: tools/ci/retry.sh rustup toolchain install nightly --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: docsrs
+          save-if: ${{ env.SAVE_RUST_CACHE == 'true' }}
+      # docs.rs builds need neither PostgreSQL nor libclang. This checks every supported
+      # version against the committed bindings and C macro snapshot on docs.rs's target.
+      - name: Type-check the docs.rs builds of pgrx-pg-sys and pgrx
+        run: ./tools/docsrs-typecheck.sh
+      - name: Verify docs.rs build path
+        run: ./tools/docsrs-check.sh

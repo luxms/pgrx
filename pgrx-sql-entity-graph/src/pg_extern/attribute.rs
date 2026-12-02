@@ -15,13 +15,15 @@
 > to the `pgrx` framework and very subject to change between versions. While you may use this, please do it with caution.
 
 */
+use crate::extern_args::ExternArgs;
 use crate::positioning_ref::PositioningRef;
 use crate::to_sql::ToSqlConfig;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, ToTokens, TokenStreamExt};
+use quote::{ToTokens, TokenStreamExt, quote};
+use syn::Token;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
-use syn::Token;
+use syn::spanned::Spanned;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub enum Attribute {
@@ -39,114 +41,92 @@ pub enum Attribute {
     ParallelRestricted,
     ShouldPanic(syn::LitStr),
     Schema(syn::LitStr),
+    Support(PositioningRef),
     Name(syn::LitStr),
-    Cost(syn::Expr),
+    Cost(Box<syn::Expr>),
     Requires(Punctuated<PositioningRef, Token![,]>),
     Sql(ToSqlConfig),
-}
-
-impl Attribute {
-    pub(crate) fn to_sql_entity_graph_tokens(&self) -> TokenStream2 {
-        match self {
-            Attribute::Immutable => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Immutable }
-            }
-            Attribute::Strict => quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Strict },
-            Attribute::Stable => quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Stable },
-            Attribute::Volatile => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Volatile }
-            }
-            Attribute::Raw => quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Raw },
-            Attribute::NoGuard => quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::NoGuard },
-            Attribute::CreateOrReplace => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::CreateOrReplace }
-            }
-            Attribute::SecurityDefiner => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::SecurityDefiner}
-            }
-            Attribute::SecurityInvoker => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::SecurityInvoker}
-            }
-            Attribute::ParallelSafe => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::ParallelSafe }
-            }
-            Attribute::ParallelUnsafe => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::ParallelUnsafe }
-            }
-            Attribute::ParallelRestricted => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::ParallelRestricted }
-            }
-            Attribute::ShouldPanic(s) => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::ShouldPanic(String::from(#s)) }
-            }
-            Attribute::Schema(s) => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Schema(String::from(#s)) }
-            }
-            Attribute::Name(s) => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Name(String::from(#s)) }
-            }
-            Attribute::Cost(s) => {
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Cost(format!("{}", #s)) }
-            }
-            Attribute::Requires(items) => {
-                let items_iter = items.iter().map(|x| x.to_token_stream()).collect::<Vec<_>>();
-                quote! { ::pgrx::pgrx_sql_entity_graph::ExternArgs::Requires(vec![#(#items_iter),*],) }
-            }
-            // This attribute is handled separately
-            Attribute::Sql(_) => {
-                quote! {}
-            }
-        }
-    }
 }
 
 impl ToTokens for Attribute {
     fn to_tokens(&self, tokens: &mut TokenStream2) {
         let quoted = match self {
-            Attribute::Immutable => quote! { immutable },
-            Attribute::Strict => quote! { strict },
-            Attribute::Stable => quote! { stable },
-            Attribute::Volatile => quote! { volatile },
-            Attribute::Raw => quote! { raw },
-            Attribute::NoGuard => quote! { no_guard },
-            Attribute::CreateOrReplace => quote! { create_or_replace },
-            Attribute::SecurityDefiner => {
+            Self::Immutable => quote! { immutable },
+            Self::Strict => quote! { strict },
+            Self::Stable => quote! { stable },
+            Self::Volatile => quote! { volatile },
+            Self::Raw => quote! { raw },
+            Self::NoGuard => quote! { no_guard },
+            Self::CreateOrReplace => quote! { create_or_replace },
+            Self::SecurityDefiner => {
                 quote! {security_definer}
             }
-            Attribute::SecurityInvoker => {
+            Self::SecurityInvoker => {
                 quote! {security_invoker}
             }
-            Attribute::ParallelSafe => {
+            Self::ParallelSafe => {
                 quote! { parallel_safe }
             }
-            Attribute::ParallelUnsafe => {
+            Self::ParallelUnsafe => {
                 quote! { parallel_unsafe }
             }
-            Attribute::ParallelRestricted => {
+            Self::ParallelRestricted => {
                 quote! { parallel_restricted }
             }
-            Attribute::ShouldPanic(s) => {
+            Self::ShouldPanic(s) => {
                 quote! { expected = #s }
             }
-            Attribute::Schema(s) => {
+            Self::Schema(s) => {
                 quote! { schema = #s }
             }
-            Attribute::Name(s) => {
+            Self::Support(item) => {
+                quote! { support = #item }
+            }
+            Self::Name(s) => {
                 quote! { name = #s }
             }
-            Attribute::Cost(s) => {
+            Self::Cost(s) => {
                 quote! { cost = #s }
             }
-            Attribute::Requires(items) => {
+            Self::Requires(items) => {
                 let items_iter = items.iter().map(|x| x.to_token_stream()).collect::<Vec<_>>();
                 quote! { requires = [#(#items_iter),*] }
             }
             // This attribute is handled separately
-            Attribute::Sql(to_sql_config) => {
+            Self::Sql(to_sql_config) => {
                 quote! { sql = #to_sql_config }
             }
         };
         tokens.append_all(quoted);
+    }
+}
+
+impl Attribute {
+    /// Convert this attribute into an [`ExternArgs`] for SQL emission.
+    ///
+    /// Returns `None` for attributes (currently only [`Attribute::Sql`]) that are handled outside the extern-args pipeline.
+    pub fn as_extern_arg(&self) -> Option<ExternArgs> {
+        Some(match self {
+            Self::CreateOrReplace => ExternArgs::CreateOrReplace,
+            Self::Immutable => ExternArgs::Immutable,
+            Self::Strict => ExternArgs::Strict,
+            Self::Stable => ExternArgs::Stable,
+            Self::Volatile => ExternArgs::Volatile,
+            Self::Raw => ExternArgs::Raw,
+            Self::NoGuard => ExternArgs::NoGuard,
+            Self::SecurityDefiner => ExternArgs::SecurityDefiner,
+            Self::SecurityInvoker => ExternArgs::SecurityInvoker,
+            Self::ParallelSafe => ExternArgs::ParallelSafe,
+            Self::ParallelUnsafe => ExternArgs::ParallelUnsafe,
+            Self::ParallelRestricted => ExternArgs::ParallelRestricted,
+            Self::ShouldPanic(v) => ExternArgs::ShouldPanic(v.value()),
+            Self::Schema(v) => ExternArgs::Schema(v.value()),
+            Self::Support(v) => ExternArgs::Support(v.clone()),
+            Self::Name(v) => ExternArgs::Name(v.value()),
+            Self::Cost(v) => ExternArgs::Cost(v.to_token_stream().to_string()),
+            Self::Requires(items) => ExternArgs::Requires(items.iter().cloned().collect()),
+            Self::Sql(_) => return None,
+        })
     }
 }
 
@@ -169,12 +149,17 @@ impl Parse for Attribute {
             "error" | "expected" => {
                 let _eq: Token![=] = input.parse()?;
                 let literal: syn::LitStr = input.parse()?;
-                Attribute::ShouldPanic(literal)
+                Self::ShouldPanic(literal)
             }
             "schema" => {
                 let _eq: Token![=] = input.parse()?;
                 let literal: syn::LitStr = input.parse()?;
-                Attribute::Schema(literal)
+                Self::Schema(literal)
+            }
+            "support" => {
+                let _eq: Token![=] = input.parse()?;
+                let item: PositioningRef = input.parse()?;
+                Self::Support(item)
             }
             "name" => {
                 let _eq: Token![=] = input.parse()?;
@@ -184,7 +169,7 @@ impl Parse for Attribute {
             "cost" => {
                 let _eq: Token![=] = input.parse()?;
                 let literal: syn::Expr = input.parse()?;
-                Self::Cost(literal)
+                Self::Cost(Box::new(literal))
             }
             "requires" => {
                 let _eq: syn::token::Eq = input.parse()?;
@@ -198,14 +183,19 @@ impl Parse for Attribute {
 
                 let _eq: Token![=] = input.parse()?;
                 match input.parse::<ArgValue>()? {
-                    ArgValue::Path(p) => Self::Sql(ToSqlConfig::from(p)),
+                    ArgValue::Path(path) => {
+                        return Err(syn::Error::new(
+                            path.span(),
+                            "expected boolean or string literal",
+                        ));
+                    }
                     ArgValue::Lit(Lit::Bool(b)) => Self::Sql(ToSqlConfig::from(b.value)),
                     ArgValue::Lit(Lit::Str(s)) => Self::Sql(ToSqlConfig::from(s)),
                     ArgValue::Lit(other) => {
                         // FIXME: add a ui test for this
                         return Err(syn::Error::new(
                             other.span(),
-                            "expected boolean, path, or string literal",
+                            "expected boolean or string literal",
                         ));
                     }
                 }
@@ -219,5 +209,72 @@ impl Parse for Attribute {
             }
         };
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::Attribute;
+    use std::str::FromStr;
+    use syn::parse::Parser;
+    use syn::punctuated::Punctuated;
+
+    fn parse(src: &str) -> Punctuated<Attribute, syn::Token![,]> {
+        let ts = proc_macro2::TokenStream::from_str(src).expect("tokenize");
+        Punctuated::<Attribute, syn::Token![,]>::parse_terminated.parse2(ts).expect("parse")
+    }
+
+    fn expected_value(attrs: &Punctuated<Attribute, syn::Token![,]>) -> Option<String> {
+        attrs.iter().find_map(|a| match a {
+            Attribute::ShouldPanic(lit) => Some(lit.value()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn plain_string_expected() {
+        let attrs = parse(r#"expected = "syntax error""#);
+        assert_eq!(expected_value(&attrs).as_deref(), Some("syntax error"));
+    }
+
+    #[test]
+    fn escaped_quotes_in_plain_string() {
+        let attrs = parse(r#"expected = "syntax error at or near \"THIS\"""#);
+        assert_eq!(expected_value(&attrs).as_deref(), Some(r#"syntax error at or near "THIS""#),);
+    }
+
+    #[test]
+    fn raw_string_with_embedded_quotes() {
+        // The bug we are pinning: the old walker would have produced `#"foo "bar""#` (raw-string delimiters leaking into the value).
+        let attrs = parse(r###"expected = r#"foo "bar""#"###);
+        assert_eq!(expected_value(&attrs).as_deref(), Some(r#"foo "bar""#));
+    }
+
+    #[test]
+    fn raw_string_with_nested_hashes() {
+        let attrs = parse(r####"expected = r##"weird"#text"##"####);
+        assert_eq!(expected_value(&attrs).as_deref(), Some(r##"weird"#text"##));
+    }
+
+    #[test]
+    fn error_alias_works_like_expected() {
+        let attrs = parse(r#"error = "boom""#);
+        assert_eq!(expected_value(&attrs).as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn other_attrs_alongside_expected_do_not_interfere() {
+        let attrs = parse(r#"immutable, expected = "ok", strict"#);
+        assert_eq!(expected_value(&attrs).as_deref(), Some("ok"));
+        assert!(attrs.iter().any(|a| matches!(a, Attribute::Immutable)));
+        assert!(attrs.iter().any(|a| matches!(a, Attribute::Strict)));
+    }
+
+    #[test]
+    fn malformed_input_is_a_syn_error_not_a_panic() {
+        let ts = proc_macro2::TokenStream::from_str("expected").expect("tokenize");
+        let result = Punctuated::<Attribute, syn::Token![,]>::parse_terminated.parse2(ts);
+        assert!(result.is_err(), "expected = is required");
     }
 }

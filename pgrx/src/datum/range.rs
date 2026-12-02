@@ -14,7 +14,7 @@ use crate::datum::{
 use crate::pg_sys;
 use core::fmt::{Display, Formatter};
 use pgrx_sql_entity_graph::metadata::{
-    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+    ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable,
 };
 use std::ops::{Deref, DerefMut, RangeFrom, RangeInclusive, RangeTo, RangeToInclusive};
 
@@ -394,11 +394,11 @@ where
             lower_bound.lower = true;
 
             // PG will serialize these lower/upper RangeBounds to a *RangeType ptr/datum
-            #[cfg(any(feature = "pg13", feature = "pg14", feature = "pg15"))]
+            #[cfg(feature = "pg15")]
             let range_type =
                 pg_sys::make_range(typecache, &mut lower_bound, &mut upper_bound, is_empty);
 
-            #[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+            #[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18", feature = "pg19"))]
             let range_type = pg_sys::make_range(
                 typecache,
                 &mut lower_bound,
@@ -535,65 +535,24 @@ unsafe impl RangeSubType for TimestampWithTimeZone {
     }
 }
 
-unsafe impl SqlTranslatable for Range<i32> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::literal("int4range"))
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::literal("int4range")))
-    }
-}
+crate::impl_sql_translatable!(Range<i32>, "int4range");
 
-unsafe impl SqlTranslatable for Range<i64> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::literal("int8range"))
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::literal("int8range")))
-    }
-}
+crate::impl_sql_translatable!(Range<i64>, "int8range");
 
-unsafe impl SqlTranslatable for Range<AnyNumeric> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::literal("numrange"))
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::literal("numrange")))
-    }
-}
+crate::impl_sql_translatable!(Range<AnyNumeric>, "numrange");
 
 unsafe impl<const P: u32, const S: u32> SqlTranslatable for Range<Numeric<P, S>> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::literal("numrange"))
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::literal("numrange")))
-    }
+    const TYPE_IDENT: &'static str = crate::pgrx_resolved_type!(Range<Numeric<P, S>>);
+    const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin =
+        pgrx_sql_entity_graph::metadata::TypeOrigin::External;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> =
+        Ok(SqlMappingRef::literal("numrange"));
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
+        Ok(ReturnsRef::One(SqlMappingRef::literal("numrange")));
 }
 
-unsafe impl SqlTranslatable for Range<Date> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::literal("daterange"))
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::literal("daterange")))
-    }
-}
+crate::impl_sql_translatable!(Range<Date>, "daterange");
 
-unsafe impl SqlTranslatable for Range<TimestampWithTimeZone> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::literal("tstzrange"))
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::literal("tstzrange")))
-    }
-}
+crate::impl_sql_translatable!(Range<TimestampWithTimeZone>, "tstzrange");
 
-unsafe impl SqlTranslatable for Range<Timestamp> {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::literal("tsrange"))
-    }
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::literal("tsrange")))
-    }
-}
+crate::impl_sql_translatable!(Range<Timestamp>, "tsrange");

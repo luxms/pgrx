@@ -1,4 +1,12 @@
 //! Memory Contexts in PostgreSQL, now with lifetimes.
+#![allow(
+    unused_unsafe,
+    reason = "docs.rs builds replace generated C macros with shells, some of which need no unsafe"
+)]
+use pgrx_sql_entity_graph::metadata::{
+    ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable,
+};
+
 // "Why isn't this pgrx::mem or pgrx::memcxt?"
 // Postgres actually uses all of:
 // - mcxt
@@ -6,10 +14,13 @@
 // - mctx
 // Search engines will see "memc[tx]{2}" and assume you mean memcpy!
 // And it's nice-ish to have shorter lifetime names and have 'mcx consistently mean the lifetime.
+use crate::callconv::{Arg, ArgAbi};
+use crate::nullable::Nullable;
 use crate::pg_sys;
 use core::{marker::PhantomData, ptr::NonNull};
 
 /// A borrowed memory context.
+#[repr(transparent)]
 pub struct MemCx<'mcx> {
     ptr: NonNull<pg_sys::MemoryContextData>,
     _marker: PhantomData<&'mcx pg_sys::MemoryContextData>,
@@ -29,8 +40,18 @@ impl<'mcx> MemCx<'mcx> {
 
     /// Allocate a raw byte buffer `size` bytes in length
     /// and returns a pointer to the new allocation.
-    pub fn alloc_bytes(&self, size: usize) -> *mut u8 {
-        unsafe { pg_sys::MemoryContextAlloc(self.ptr.as_ptr(), size).cast() }
+    pub fn alloc_bytes(&self, size: usize) -> Result<NonNull<u8>, OutOfMemory> {
+        let flags = (pg_sys::MCXT_ALLOC_NO_OOM) as i32;
+        let ptr = unsafe { pg_sys::MemoryContextAllocExtended(self.ptr.as_ptr(), size, flags) };
+        NonNull::new(ptr.cast()).ok_or(OutOfMemory::new())
+    }
+
+    /// Allocate a raw byte buffer `size` bytes in length
+    /// and returns a pointer to the new allocation.
+    pub fn alloc_zeroed_bytes(&self, size: usize) -> Result<NonNull<u8>, OutOfMemory> {
+        let flags = (pg_sys::MCXT_ALLOC_NO_OOM | pg_sys::MCXT_ALLOC_ZERO) as i32;
+        let ptr = unsafe { pg_sys::MemoryContextAllocExtended(self.ptr.as_ptr(), size, flags) };
+        NonNull::new(ptr.cast()).ok_or(OutOfMemory::new())
     }
 
     /// Stores the current memory context, switches to *this* memory context,
@@ -43,11 +64,26 @@ impl<'mcx> MemCx<'mcx> {
     /// Postgres environment in an invalid state.
     /// Please do not use this method with closures that can panic (of course, this is
     /// less of a concern for unit tests).
+    /// Call on the backend thread, and keep the previous current context live
+    /// through `f` so it can be restored.
     pub unsafe fn exec_in<T>(&self, f: impl FnOnce() -> T) -> T {
-        let remembered = pg_sys::MemoryContextSwitchTo(self.ptr.as_ptr());
+        // SAFETY: This borrowed context is live, and the caller promises that
+        // execution can finish normally on the backend thread.
+        let remembered = unsafe { pg_sys::MemoryContextSwitchTo(self.ptr.as_ptr()) };
         let res = f();
-        pg_sys::MemoryContextSwitchTo(remembered);
+        // SAFETY: The previous current context remains live through `f`.
+        unsafe { pg_sys::MemoryContextSwitchTo(remembered) };
         res
+    }
+}
+
+#[derive(Debug)]
+pub struct OutOfMemory {
+    _reserve: (),
+}
+impl OutOfMemory {
+    pub fn new() -> OutOfMemory {
+        OutOfMemory { _reserve: () }
     }
 }
 
@@ -61,7 +97,11 @@ where
     f(&memcx)
 }
 
-#[cfg(all(feature = "nightly", feature = "pg16", feature = "pg17", feature = "pg18"))]
+// `MemoryContextAllocAligned` was introduced in Postgres 16
+#[cfg(all(
+    feature = "nightly",
+    any(feature = "pg16", feature = "pg17", feature = "pg18", feature = "pg19")
+))]
 mod nightly {
     use super::*;
     use std::slice;
@@ -71,11 +111,9 @@ mod nightly {
             &self,
             layout: std::alloc::Layout,
         ) -> Result<NonNull<[u8]>, std::alloc::AllocError> {
+            // With no MCXT_ALLOC flags, PostgreSQL enforces its ordinary size limit
+            // and raises ERROR on allocation failure rather than returning NULL.
             unsafe {
-                // Bitflags for MemoryContextAllocAligned:
-                // #define MCXT_ALLOC_HUGE    0x01 /* allow huge allocation (> 1 GB) */
-                // #define MCXT_ALLOC_NO_OOM  0x02 /* no failure if out-of-memory */
-                // #define MCXT_ALLOC_ZERO    0x04 /* zero allocated memory */
                 let ptr = pg_sys::MemoryContextAllocAligned(
                     self.ptr.as_ptr(),
                     layout.size(),
@@ -99,20 +137,53 @@ mod nightly {
         ) -> Result<NonNull<[u8]>, std::alloc::AllocError> {
             // Overriding default function here to use Postgres' zeroing implementation.
             // Postgres 16 and newer permit any arbitrary power-of-2 alignment
+            // SAFETY: MemCx holds a live context on the backend thread. Layout
+            // supplies a power-of-two alignment, and MCXT_ALLOC_ZERO initializes
+            // the requested bytes. Without MCXT_ALLOC_NO_OOM, allocation failure
+            // raises an error rather than returning null.
             unsafe {
-                // Bitflags for MemoryContextAllocAligned:
-                // #define MCXT_ALLOC_HUGE    0x01 /* allow huge allocation (> 1 GB) */
-                // #define MCXT_ALLOC_NO_OOM  0x02 /* no failure if out-of-memory */
-                // #define MCXT_ALLOC_ZERO    0x04 /* zero allocated memory */
                 let ptr = pg_sys::MemoryContextAllocAligned(
                     self.ptr.as_ptr(),
                     layout.size(),
                     layout.align(),
-                    4,
+                    pg_sys::MCXT_ALLOC_ZERO as i32,
                 );
                 let slice: &mut [u8] = slice::from_raw_parts_mut(ptr.cast(), layout.size());
                 Ok(NonNull::new_unchecked(slice))
             }
         }
     }
+}
+
+unsafe impl<'fcx> ArgAbi<'fcx> for &MemCx<'fcx> {
+    unsafe fn unbox_arg_unchecked(_arg: Arg<'_, 'fcx>) -> Self {
+        // SAFETY: We are called to unbox an argument, which means the backend was initialized.
+        // We use this horrific expression to allow the lifetime to be extended arbitrarily
+        // and achieve an "in-place" transformation of CurrentMemoryContext's pointer.
+        // The soundness of this is riding on the lifetimes used for `unbox_arg_unchecked` in our macros,
+        // as the expanded code is designed so that `fcinfo` and each `arg` are truly "borrowed" in rustc's eyes.
+        unsafe { &*((&raw mut pg_sys::CurrentMemoryContext).cast()) }
+    }
+
+    unsafe fn unbox_nullable_arg(arg: Arg<'_, 'fcx>) -> Nullable<Self> {
+        // SAFETY: Should never happen in actuality, but as long as we're here...
+        if unsafe { pg_sys::CurrentMemoryContext.is_null() } {
+            Nullable::Null
+        } else {
+            Nullable::Valid(Self::unbox_arg_unchecked(arg))
+        }
+    }
+
+    fn is_virtual_arg() -> bool {
+        true
+    }
+}
+
+/// SAFETY: virtual argument
+unsafe impl<'mcx> SqlTranslatable for &MemCx<'mcx> {
+    const TYPE_IDENT: &'static str = crate::pgrx_resolved_type!(MemCx<'mcx>);
+    const TYPE_ORIGIN: pgrx_sql_entity_graph::metadata::TypeOrigin =
+        pgrx_sql_entity_graph::metadata::TypeOrigin::External;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Ok(SqlMappingRef::Skip);
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> = Ok(ReturnsRef::One(SqlMappingRef::Skip));
 }

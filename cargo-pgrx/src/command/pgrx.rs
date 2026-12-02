@@ -28,6 +28,7 @@ impl CommandExecute for Pgrx {
 
 #[derive(clap::Subcommand, Debug)]
 enum CargoPgrxSubCommands {
+    Bench(super::bench::Bench),
     Init(super::init::Init),
     Info(super::info::Info),
     Start(super::start::Start),
@@ -41,7 +42,7 @@ enum CargoPgrxSubCommands {
     Connect(super::connect::Connect),
     Test(super::test::Test),
     Get(super::get::Get),
-    Cross(super::cross::Cross),
+    Migrate(super::migrate::Migrate),
     Upgrade(super::upgrade::Upgrade),
     Regress(super::regress::Regress),
 }
@@ -51,6 +52,7 @@ impl CommandExecute for CargoPgrxSubCommands {
         use CargoPgrxSubCommands::*;
         check_for_sql_generator_binary()?;
         match self {
+            Bench(c) => c.execute(),
             Init(c) => c.execute(),
             Info(c) => c.execute(),
             Start(c) => c.execute(),
@@ -58,13 +60,13 @@ impl CommandExecute for CargoPgrxSubCommands {
             Status(c) => c.execute(),
             New(c) => c.execute(),
             Install(c) => c.execute(),
+            Migrate(c) => c.execute(),
             Package(c) => c.execute(),
             Schema(c) => c.execute(),
             Run(c) => c.execute(),
             Connect(c) => c.execute(),
             Test(c) => c.execute(),
             Get(c) => c.execute(),
-            Cross(c) => c.execute(),
             Upgrade(c) => c.execute(),
             Regress(c) => c.execute(),
         }

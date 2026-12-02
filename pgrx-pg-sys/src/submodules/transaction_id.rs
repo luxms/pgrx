@@ -7,8 +7,9 @@
 //LICENSE All rights reserved.
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+use crate::__pgrx_c_macros::{CUnsignedInt, CValue, expression_result::CExpression};
 use pgrx_sql_entity_graph::metadata::{
-    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+    ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable, TypeOrigin,
 };
 use std::fmt::{self, Debug, Display, Formatter};
 
@@ -27,11 +28,30 @@ type InternalTransactionId = u32;
 pub struct TransactionId(InternalTransactionId);
 
 impl TransactionId {
-    pub const INVALID: Self = Self(0);
-    pub const BOOTSTRAP: Self = Self(1);
-    pub const FROZEN: Self = Self(2);
-    pub const FIRST_NORMAL: Self = Self(3);
-    pub const MAX: Self = Self(InternalTransactionId::MAX);
+    /// Invalid transaction identity from the selected PostgreSQL headers.
+    pub const INVALID: Self =
+        Self::from_header_constant(crate::include::InvalidTransactionId as u128);
+    /// Bootstrap transaction identity from the selected PostgreSQL headers.
+    pub const BOOTSTRAP: Self =
+        Self::from_header_constant(crate::include::BootstrapTransactionId as u128);
+    /// Frozen transaction identity from the selected PostgreSQL headers.
+    pub const FROZEN: Self =
+        Self::from_header_constant(crate::include::FrozenTransactionId as u128);
+    /// First normal transaction identity from the selected PostgreSQL headers.
+    pub const FIRST_NORMAL: Self =
+        Self::from_header_constant(crate::include::FirstNormalTransactionId as u128);
+    /// Maximum transaction identity from the selected PostgreSQL headers.
+    pub const MAX: Self = Self::from_header_constant(crate::include::MaxTransactionId as u128);
+
+    // Bindgen can represent vendor uint64 constants as usize. Check before narrowing
+    // so an out-of-range header constant fails const evaluation instead of truncating.
+    pub(crate) const fn from_header_constant(value: u128) -> Self {
+        assert!(
+            value <= InternalTransactionId::MAX as u128,
+            "transaction ID constant exceeds its ABI width"
+        );
+        Self(value as InternalTransactionId)
+    }
 
     pub const fn from_inner(xid: InternalTransactionId) -> Self {
         Self(xid)
@@ -76,14 +96,38 @@ impl From<TransactionId> for crate::Datum {
     }
 }
 
-unsafe impl SqlTranslatable for TransactionId {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::literal("xid"))
+/// Convert an `unsigned int` C macro result to a `TransactionId`, widening for 64-bit XIDs.
+///
+/// Like `CExpression::get_usize`, this goes by the result's C type, so it accepts any
+/// `unsigned int` result, not only one that PostgreSQL declares as `TransactionId`.
+impl From<CExpression<CValue<CUnsignedInt>>> for TransactionId {
+    /// Preserve all 32 bits, zero-extending when the selected transaction ID is wider.
+    fn from(value: CExpression<CValue<CUnsignedInt>>) -> Self {
+        TransactionId::from_inner(value.get().into())
     }
+}
 
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::literal("xid")))
+// C uint64 is unsigned long on LP64 and unsigned long long on LLP64.
+#[cfg(feature = "xid8")]
+impl From<CExpression<CValue<crate::__pgrx_c_macros::CUnsignedLong>>> for TransactionId {
+    fn from(value: CExpression<CValue<crate::__pgrx_c_macros::CUnsignedLong>>) -> Self {
+        Self::from_inner(value.get().into())
     }
+}
+
+#[cfg(feature = "xid8")]
+impl From<CExpression<CValue<crate::__pgrx_c_macros::CUnsignedLongLong>>> for TransactionId {
+    fn from(value: CExpression<CValue<crate::__pgrx_c_macros::CUnsignedLongLong>>) -> Self {
+        Self::from_inner(value.get())
+    }
+}
+
+unsafe impl SqlTranslatable for TransactionId {
+    const TYPE_IDENT: &'static str = pgrx_sql_entity_graph::pgrx_resolved_type!(TransactionId);
+    const TYPE_ORIGIN: TypeOrigin = TypeOrigin::External;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Ok(SqlMappingRef::literal("xid"));
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
+        Ok(ReturnsRef::One(SqlMappingRef::literal("xid")));
 }
 
 impl Debug for TransactionId {
