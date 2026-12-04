@@ -10,7 +10,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(non_snake_case)]
 
-use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ffi::{CStr, c_char, c_void};
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -22,6 +22,9 @@ use std::panic::{
 };
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod error_data;
+use error_data::ErrorDataCopy;
 
 use crate::AsPgCStr;
 use crate::elog::PgLogLevel;
@@ -291,83 +294,6 @@ impl CaughtPostgresError {
     }
 }
 
-/// Declares `ErrorDataCopy` with the fields of `ErrorData`, which its conversions name without
-/// `..`, so a field that Postgres adds is a compile error rather than a field pgrx doesn't copy.
-macro_rules! error_data_copy {
-    ($($scalar:ident: $ty:ty),* ; $($string:ident),* $(,)?) => {
-        /// A Rust-owned copy of every field of a caught ERROR's `ErrorData`, which outlives any
-        /// memory context reset.  Its strings are byte for byte, in the server's encoding.
-        #[derive(Debug)]
-        struct ErrorDataCopy {
-            $($scalar: $ty,)*
-            $($string: Option<CString>,)*
-        }
-
-        impl ErrorDataCopy {
-            /// # Safety
-            ///
-            /// Each of `edata`'s strings is null or NUL-terminated.
-            unsafe fn new(edata: &crate::ErrorData) -> Self {
-                let crate::ErrorData { $($scalar,)* $($string,)* assoc_context: _ } = *edata;
-                // SAFETY: the caller vouches for the strings
-                unsafe { Self { $($scalar,)* $($string: owned_c_str($string),)* } }
-            }
-
-            /// The bytes the strings take with their NULs
-            fn strings_len(&self) -> usize {
-                [$(&self.$string),*].into_iter().flatten().map(|s| s.as_bytes_with_nul().len()).sum()
-            }
-
-            /// This copy as an `ErrorData`, with its strings written from `buf` on.
-            ///
-            /// # Safety
-            ///
-            /// `buf` is valid for writes of `self.strings_len()` bytes.
-            unsafe fn error_data(&self, mut buf: *mut c_char) -> crate::ErrorData {
-                // SAFETY: the caller vouches for `buf`
-                unsafe {
-                    crate::ErrorData {
-                        $($scalar: self.$scalar,)*
-                        $($string: write_c_str(&self.$string, &mut buf),)*
-                        // ReThrowError() sets this to ErrorContext anyway
-                        assoc_context: crate::ErrorContext,
-                    }
-                }
-            }
-        }
-    };
-}
-
-error_data_copy!(
-    elevel: c_int,
-    output_to_server: bool,
-    output_to_client: bool,
-    hide_stmt: bool,
-    hide_ctx: bool,
-    lineno: c_int,
-    sqlerrcode: c_int,
-    cursorpos: c_int,
-    internalpos: c_int,
-    saved_errno: c_int;
-    filename,
-    funcname,
-    domain,
-    context_domain,
-    message,
-    detail,
-    detail_log,
-    hint,
-    context,
-    backtrace,
-    message_id,
-    schema_name,
-    table_name,
-    column_name,
-    datatype_name,
-    constraint_name,
-    internalquery,
-);
-
 impl ErrorDataCopy {
     /// The report that catch handlers see, with its strings decoded as UTF-8
     fn report(&self) -> ErrorReport {
@@ -387,60 +313,6 @@ impl ErrorDataCopy {
             },
         }
     }
-
-    /// Lays the copy out in one `ErrorContext` allocation for `ReThrowError()`.  That copies the
-    /// strings Postgres frees with an error, but keeps the others, such as `filename`, as they
-    /// are, so they need memory that lasts until Postgres discards the error, which it does by
-    /// resetting `ErrorContext`.  Returns `None` when `ErrorContext` has no memory left.
-    ///
-    /// # Safety
-    ///
-    /// Call only on the backend thread.
-    unsafe fn in_error_context(&self) -> Option<NonNull<crate::ErrorData>> {
-        let size = size_of::<crate::ErrorData>() + self.strings_len();
-        // SAFETY: ErrorContext exists once Postgres can raise an ERROR.  The allocation is
-        // MAXALIGNed, which suits ErrorData, and has room for it and then for the strings.  It
-        // can't raise, which a guard that has already caught its panic relies on: NO_OOM returns
-        // null instead, and HUGE accepts any size these strings can add up to.
-        unsafe {
-            let edata = NonNull::new(
-                crate::MemoryContextAllocExtended(
-                    crate::ErrorContext,
-                    size,
-                    (crate::MCXT_ALLOC_HUGE | crate::MCXT_ALLOC_NO_OOM) as _,
-                )
-                .cast::<crate::ErrorData>(),
-            )?;
-            edata.write(self.error_data(edata.as_ptr().add(1).cast()));
-            Some(edata)
-        }
-    }
-}
-
-/// # Safety
-///
-/// `s` is null or NUL-terminated.
-unsafe fn owned_c_str(s: *const c_char) -> Option<CString> {
-    // SAFETY: the caller vouches for `s`
-    (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) }.to_owned())
-}
-
-/// Writes `s` and its NUL at `*buf` and moves `*buf` past them.  Returns where `s` was written,
-/// or null for `None`.
-///
-/// # Safety
-///
-/// `*buf` is valid for writes of `s` and its NUL.
-unsafe fn write_c_str(s: &Option<CString>, buf: &mut *mut c_char) -> *mut c_char {
-    let Some(s) = s else { return ptr::null_mut() };
-    let bytes = s.as_bytes_with_nul();
-    let start = *buf;
-    // SAFETY: the caller vouches for the room, and Rust's copy can't overlap Postgres' memory
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), start, bytes.len());
-        *buf = start.add(bytes.len());
-    }
-    start
 }
 
 impl ErrorReportWithLevel {
