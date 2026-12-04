@@ -842,6 +842,8 @@ fn packaging_codegen_profiles_preserve_original_c_arithmetic() {
         "-fno-semantic-interposition",
         "-ffile-prefix-map=/build=/source",
         "-fdebug-prefix-map=/build=/source",
+        "-frecord-gcc-switches",
+        "-fmessage-length=0",
     ]
     .map(str::to_owned);
     let frontend = inspect(&scanner, &header, &arguments, None).unwrap();
@@ -861,6 +863,45 @@ fn packaging_codegen_profiles_preserve_original_c_arithmetic() {
         )
         .is_empty()
     );
+}
+
+/// Linux packaging flags must reach both Clang paths and permit runtime support generation.
+#[test]
+fn linux_packaging_metadata_flags_preserve_support_generation() {
+    let _lock = SCANNER_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scanner = MacroScanner::new().unwrap();
+    let header = fixture("frontend_environment.h");
+    let names = ["FRONT_REDEFINED"];
+    for (record, length) in [
+        ("-frecord-gcc-switches", "-fmessage-length=0"),
+        ("-fno-record-gcc-switches", "-fmessage-length=80"),
+    ] {
+        // Header-only inspection also exercises the reported Linux target on non-Linux hosts.
+        let arguments =
+            ["--target=x86_64-unknown-linux-gnu", "-fwrapv", record, length].map(str::to_owned);
+        let frontend = inspect(&scanner, &header, &arguments, None).unwrap();
+        validate_support_profile(frontend.profile()).unwrap();
+        assert!(frontend.profile().arguments.starts_with(&arguments));
+        assert_eq!(frontend.profile().signed_overflow, SignedOverflow::Wrapping);
+        let session = AnalysisSession::prepare(&scanner, &frontend, &names).unwrap();
+        assert!(matches!(emit(&session, names[0]).status, EmissionStatus::Emitted { .. }));
+        pgrx_c_macros::emit_support_artifact_with_bindings(
+            &session,
+            &names,
+            &pgrx_c_macros::BindingCatalog::default(),
+        )
+        .expect("metadata and diagnostic flags must permit runtime support generation");
+        assert!(
+            oracle::run_c(
+                &frontend.profile().compiler.executable,
+                &header,
+                "_Static_assert(FRONT_REDEFINED(10) == 12, \"Linux packaging arithmetic\");\n",
+                &frontend.profile().arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+                false,
+            )
+            .is_empty()
+        );
+    }
 }
 
 /// Translate recorded Windows flags through both compiler paths while independently validating

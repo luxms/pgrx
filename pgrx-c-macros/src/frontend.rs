@@ -2306,12 +2306,20 @@ fn semantic_options(
     Ok((overflow, unsupported))
 }
 
-/// Recognize only reviewed path mapping and register-clear modes; unrecognized `-f` options still
-/// reject the profile so a new ABI or language mode cannot silently enter Rust lowering.
+/// Recognize reviewed packaging and diagnostic controls; unrecognized `-f` options still reject
+/// the profile so a new ABI or language mode cannot silently enter Rust lowering.
 fn is_packaging_codegen_option(argument: &str) -> bool {
-    ["-ffile-prefix-map=", "-fdebug-prefix-map=", "-fmacro-prefix-map="]
-        .into_iter()
-        .any(|prefix| argument.strip_prefix(prefix).is_some_and(|mapping| mapping.contains('=')))
+    // These affect object metadata and diagnostic wrapping, not C values or layouts.
+    // Keep the original arguments for Clang inspection and native support compilation.
+    matches!(argument, "-frecord-gcc-switches" | "-fno-record-gcc-switches")
+        || argument.strip_prefix("-fmessage-length=").is_some_and(|length| {
+            !length.is_empty()
+                && length.bytes().all(|byte| byte.is_ascii_digit())
+                && length.parse::<u32>().is_ok()
+        })
+        || ["-ffile-prefix-map=", "-fdebug-prefix-map=", "-fmacro-prefix-map="].into_iter().any(
+            |prefix| argument.strip_prefix(prefix).is_some_and(|mapping| mapping.contains('=')),
+        )
         || matches!(
             argument,
             "-fzero-call-used-regs=skip"
@@ -4214,6 +4222,50 @@ mod tests {
         ] {
             assert_eq!(semantic_options(&[option.into()], "clang -cc1\n").unwrap().1, [option]);
         }
+    }
+
+    /// Metadata and diagnostic controls must not relax the gate for C semantic changes.
+    #[test]
+    fn packaging_metadata_options_require_valid_spellings() {
+        for option in [
+            "-frecord-gcc-switches",
+            "-fno-record-gcc-switches",
+            "-fmessage-length=0",
+            "-fmessage-length=80",
+        ] {
+            let (overflow, unsupported) =
+                semantic_options(&[option.into()], "clang -cc1 -fwrapv\n").unwrap();
+            assert_eq!(overflow, SignedOverflow::Wrapping);
+            assert!(unsupported.is_empty(), "{option}");
+        }
+        for option in [
+            "-frecord-gcc-switches=1",
+            "-fno-record-gcc-switches=1",
+            "-frecord-gcc-switches-other",
+            "-fmessage-length",
+            "-fmessage-length=",
+            "-fmessage-length=-1",
+            "-fmessage-length=+1",
+            "-fmessage-length=1x",
+            "-fmessage-length= 1",
+            "-fmessage-length=4294967296",
+            "-fmessage-length=８０",
+            "-fpack-struct=1",
+            "-funknown-semantics",
+        ] {
+            let (_, unsupported) = semantic_options(&[option.into()], "clang -cc1\n").unwrap();
+            assert_eq!(unsupported, [option], "{option}");
+        }
+        let (_, unsupported) = semantic_options(
+            &[
+                "-frecord-gcc-switches".into(),
+                "-fmessage-length=0".into(),
+                "-fpack-struct=1".into(),
+            ],
+            "clang -cc1\n",
+        )
+        .unwrap();
+        assert_eq!(unsupported, ["-fpack-struct=1"]);
     }
 
     /// Replay every snapshot in the requested dialect rather than libclang's default dialect,
