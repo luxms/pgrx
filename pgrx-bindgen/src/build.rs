@@ -58,6 +58,8 @@ const YANKED_POSTGRES_VERSIONS: &[PgVersion] = &[
 mod binding_symbols;
 /// Keep the C examples in headers' documentation comments out of Rust doctests.
 mod doc_comments;
+/// Detect reviewed vendor error fields from the selected bindings, including imported bundles.
+mod error_data;
 /// Render provenance-derived header modules and same-scope support fragments for publication.
 mod macro_files;
 /// Merge every version's macro documentation into the docs.rs snapshot.
@@ -187,6 +189,7 @@ impl bindgen::callbacks::ParseCallbacks for BindingOverride {
 /// configuration with Cargo before compiling consumers.
 pub fn main() -> eyre::Result<()> {
     println!("cargo:rustc-check-cfg=cfg(docsrs)");
+    println!("cargo:rustc-check-cfg=cfg(pgrx_error_data_pgac_context)");
     println!("cargo:rustc-check-cfg=cfg(pgrx_c_char_signed)");
     println!("cargo:rustc-check-cfg=cfg(pgrx_c_char_unsigned)");
     println!("cargo:rustc-check-cfg=cfg(pgrx_c_alignment)");
@@ -366,6 +369,10 @@ fn generate_bindings(
         .wrap_err_with(|| {
             format!("generating bindings and C macros for pg{major_version} failed")
         })?;
+
+    if active && error_data::has_pgac_context(&bindgen_output) {
+        println!("cargo:rustc-cfg=pgrx_error_data_pgac_context");
+    }
 
     let oids = extract_oids(&bindgen_output);
     let rewritten_items = rewrite_items(bindgen_output, &oids)
